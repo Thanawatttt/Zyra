@@ -1,0 +1,2969 @@
+use crate::{
+    agent::{COMMANDS, Event, ModelInfo, Request},
+    config::PasteConfig,
+    paste::{
+        PasteAccumulator, PersistedPaste, Segment, SegmentedBuffer, format_count, format_size,
+        osc52_copy_sequence, slice_lines, strip_terminal_escapes,
+    },
+    store::Session,
+    wire::{Cancel, Message},
+    workspace::preview,
+};
+use anyhow::Result;
+use crossterm::{
+    cursor::Show,
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers,
+    },
+    execute,
+    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use ratatui::{
+    Terminal,
+    backend::CrosstermBackend,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph},
+};
+use std::{
+    collections::VecDeque,
+    io,
+    sync::mpsc::{Receiver, Sender},
+    time::{Duration, Instant},
+};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Clone, Copy)]
+struct Theme {
+    purple: Color,
+    muted: Color,
+    cyan: Color,
+    green: Color,
+    amber: Color,
+    orange: Color,
+    red: Color,
+    border_dim: Color,
+    paste_bg: Color,
+    paste_fg: Color,
+    paste_focus_bg: Color,
+    paste_focus_fg: Color,
+    ascii: bool,
+}
+impl Theme {
+    fn load() -> Self {
+        let term = std::env::var("TERM").unwrap_or_default();
+        let term_program = std::env::var("TERM_PROGRAM").unwrap_or_default();
+        let ascii = std::env::var_os("ZYRA_ASCII").is_some() || term == "dumb";
+        let no_color = std::env::var_os("NO_COLOR").is_some() || term == "dumb";
+        let truecolor = !no_color
+            && (std::env::var("COLORTERM")
+                .is_ok_and(|v| v.contains("truecolor") || v.contains("24bit"))
+                || std::env::var_os("WT_SESSION").is_some()
+                || matches!(
+                    term_program.as_str(),
+                    "vscode" | "WezTerm" | "iTerm.app" | "Windows_Terminal" | "Ghostty" | "kitty"
+                ));
+        if no_color {
+            Self {
+                purple: Color::Reset,
+                muted: Color::Reset,
+                cyan: Color::Reset,
+                green: Color::Reset,
+                amber: Color::Reset,
+                orange: Color::Reset,
+                red: Color::Reset,
+                border_dim: Color::Reset,
+                paste_bg: Color::Reset,
+                paste_fg: Color::Reset,
+                paste_focus_bg: Color::Reset,
+                paste_focus_fg: Color::Reset,
+                ascii,
+            }
+        } else if truecolor {
+            Self {
+                purple: Color::Rgb(96, 165, 250),
+                muted: Color::Rgb(142, 148, 160),
+                cyan: Color::Rgb(125, 211, 252),
+                green: Color::Rgb(134, 239, 172),
+                amber: Color::Rgb(252, 211, 117),
+                orange: Color::Rgb(251, 146, 60),
+                red: Color::Rgb(248, 113, 113),
+                border_dim: Color::Rgb(108, 112, 122),
+                paste_bg: Color::Rgb(30, 52, 86),
+                paste_fg: Color::Rgb(191, 219, 254),
+                paste_focus_bg: Color::Rgb(46, 86, 148),
+                paste_focus_fg: Color::White,
+                ascii,
+            }
+        } else if term.contains("256color") {
+            Self {
+                purple: Color::Indexed(75),
+                muted: Color::Indexed(246),
+                cyan: Color::Indexed(117),
+                green: Color::Indexed(114),
+                amber: Color::Indexed(222),
+                orange: Color::Indexed(208),
+                red: Color::Indexed(203),
+                border_dim: Color::Indexed(244),
+                paste_bg: Color::Indexed(24),
+                paste_fg: Color::Indexed(153),
+                paste_focus_bg: Color::Indexed(32),
+                paste_focus_fg: Color::White,
+                ascii,
+            }
+        } else {
+            Self {
+                purple: Color::LightBlue,
+                muted: Color::Gray,
+                cyan: Color::Cyan,
+                green: Color::Green,
+                amber: Color::Yellow,
+                orange: Color::Yellow,
+                red: Color::LightRed,
+                border_dim: Color::Gray,
+                paste_bg: Color::Blue,
+                paste_fg: Color::White,
+                paste_focus_bg: Color::White,
+                paste_focus_fg: Color::Black,
+                ascii,
+            }
+        }
+    }
+    fn border(self) -> BorderType {
+        if self.ascii {
+            BorderType::Plain
+        } else {
+            BorderType::Rounded
+        }
+    }
+    fn mode_color(self, mode: usize) -> Color {
+        match mode {
+            0 => self.orange,     // Plan
+            1 => self.border_dim, // Ask
+            2 => self.green,      // AcceptEdits
+            3 => self.purple,     // Auto (blue)
+            _ => self.red,        // YOLO
+        }
+    }
+}
+
+struct Restore;
+impl Drop for Restore {
+    fn drop(&mut self) {
+        let _ = execute!(
+            io::stdout(),
+            DisableBracketedPaste,
+            LeaveAlternateScreen,
+            Show
+        );
+        let _ = terminal::disable_raw_mode();
+    }
+}
+struct PastePreview {
+    id: u64,
+    scroll: usize,
+    editing: bool,
+    edit_text: String,
+    copied_notice: bool,
+}
+
+struct LargePasteModal {
+    raw: String,
+    estimated_tokens: usize,
+    line_count: usize,
+    range_mode: bool,
+    range_input: String,
+}
+
+const THINKING_LEVELS: &[&str] = &["default", "off", "low", "medium", "high"];
+const PERMISSION_MODES: &[(&str, &str)] = &[
+    ("plan", "Read-only exploration; blocks edits and commands"),
+    ("ask", "Ask approval before edits and commands"),
+    ("accept-edits", "Accept ordinary edits; ask for commands"),
+    ("auto", "Accept edits and allowlisted commands"),
+    ("yolo", "Auto-approve edits and commands (no prompts)"),
+];
+
+enum PickerModal {
+    Models {
+        models: Vec<ModelInfo>,
+        thinking_idx: usize,
+        selected: usize,
+    },
+    Thinking {
+        selected: usize,
+    },
+    Mode {
+        selected: usize,
+    },
+}
+
+pub struct ExitSummary {
+    pub session_id: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+}
+
+struct State {
+    buf: SegmentedBuffer,
+    session_id: String,
+    tokens_in: i64,
+    tokens_out: i64,
+    paste_cfg: PasteConfig,
+    context_window: usize,
+    reserve_tokens: usize,
+    spill_dir: Option<std::path::PathBuf>,
+    accumulator: PasteAccumulator,
+    paste_preview: Option<PastePreview>,
+    large_paste: Option<LargePasteModal>,
+    picker: Option<PickerModal>,
+    thinking: String,
+    persisted_pastes: Vec<PersistedPaste>,
+    pending_osc52: Option<String>,
+    messages: VecDeque<Message>,
+    stream: String,
+    project: String,
+    branch: String,
+    model: String,
+    mode: usize,
+    status: String,
+    busy: Option<Cancel>,
+    busy_started: Option<Instant>,
+    anim_tick: usize,
+    approval: Option<String>,
+    approval_scroll: usize,
+    sessions: Option<Vec<Session>>,
+    selection: usize,
+    queue: VecDeque<String>,
+    history_index: Option<usize>,
+    prompt_history: Vec<SegmentedBuffer>,
+    palette: bool,
+    details: bool,
+    task_pane: bool,
+    tasks: Vec<serde_json::Value>,
+    bindings: std::collections::BTreeMap<String, String>,
+    scroll: usize,
+    dirty: bool,
+    draft_at: Option<Instant>,
+    last_interrupt: Option<Instant>,
+    approval_command: bool,
+    fatal: Option<String>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            buf: SegmentedBuffer::default(),
+            session_id: String::new(),
+            tokens_in: 0,
+            tokens_out: 0,
+            paste_cfg: PasteConfig::default(),
+            context_window: 32_768,
+            reserve_tokens: 4_096,
+            spill_dir: Some(std::env::temp_dir().join("zyra-pastes")),
+            accumulator: PasteAccumulator::default(),
+            paste_preview: None,
+            large_paste: None,
+            picker: None,
+            thinking: "default".into(),
+            persisted_pastes: Vec::new(),
+            pending_osc52: None,
+            messages: VecDeque::new(),
+            stream: String::new(),
+            project: String::new(),
+            branch: String::new(),
+            model: String::new(),
+            mode: 1,
+            status: String::new(),
+            busy: None,
+            busy_started: None,
+            anim_tick: 0,
+            approval: None,
+            approval_scroll: 0,
+            sessions: None,
+            selection: 0,
+            queue: VecDeque::new(),
+            history_index: None,
+            prompt_history: Vec::new(),
+            palette: false,
+            details: false,
+            task_pane: false,
+            tasks: Vec::new(),
+            bindings: std::collections::BTreeMap::new(),
+            scroll: 0,
+            dirty: false,
+            draft_at: None,
+            last_interrupt: None,
+            approval_command: false,
+            fatal: None,
+        }
+    }
+}
+
+impl State {
+    fn available_context(&self) -> usize {
+        self.context_window
+            .saturating_sub(self.reserve_tokens)
+            .max(1)
+    }
+
+    fn ingest_paste(&mut self, raw: String) {
+        let raw = raw.replace('\0', "");
+        if raw.is_empty() {
+            return;
+        }
+        let est = crate::paste::estimate_tokens(raw.len());
+        let avail = self.available_context();
+        if self.paste_cfg.enabled && est > avail {
+            self.large_paste = Some(LargePasteModal {
+                line_count: crate::paste::count_lines(&raw),
+                estimated_tokens: est,
+                raw,
+                range_mode: false,
+                range_input: String::new(),
+            });
+            self.status = "Large paste exceeds available context — choose an action".into();
+            return;
+        }
+        if let Some(id) = self
+            .buf
+            .insert_paste(raw, &self.paste_cfg, self.spill_dir.as_deref())
+            && let Some(p) = self.buf.pastes().into_iter().find(|p| p.id == id)
+        {
+            self.status = format!(
+                "Collapsed paste #{} ({} lines, ~{} tok)",
+                p.id,
+                format_count(p.line_count),
+                format_count(p.estimated_tokens)
+            );
+        }
+        self.palette = false;
+        self.dirty = true;
+        self.draft_at = Some(Instant::now());
+    }
+
+    fn flush_paste_accumulator(&mut self) {
+        if let Some(raw) = self.accumulator.flush() {
+            self.ingest_paste(raw);
+        }
+    }
+
+    fn current_plain_text(&self) -> String {
+        self.buf.expand_for_model().unwrap_or_default()
+    }
+
+    fn message(&mut self, message: Message) {
+        if message.role == "user" {
+            let mut snap = SegmentedBuffer::default();
+            snap.set_plain_text(message.content.clone());
+            self.prompt_history.push(snap);
+            self.history_index = None;
+        }
+        self.messages.push_back(message);
+        while self.messages.len() > 300 {
+            self.messages.pop_front();
+        }
+    }
+    fn event(&mut self, event: Event, requests: &Sender<Request>) -> bool {
+        self.dirty = true;
+        match event {
+            Event::Ready {
+                session,
+                history,
+                mode,
+                project,
+                branch,
+            } => {
+                self.messages.clear();
+                self.prompt_history.clear();
+                self.history_index = None;
+                self.project = project;
+                self.branch = branch;
+                self.session_id = session.id;
+                self.tokens_in = session.input_tokens;
+                self.tokens_out = session.output_tokens;
+                self.model = session.model;
+                self.mode = mode as usize;
+                self.buf = SegmentedBuffer::from_draft(&session.draft);
+                self.sessions = None;
+                self.scroll = 0;
+                self.status = "Ready".into();
+                for message in history {
+                    self.message(message);
+                }
+            }
+            Event::Message(message) => {
+                if message.role == "assistant" {
+                    self.stream.clear();
+                }
+                if message.role == "local" {
+                    self.approval_command = false;
+                }
+                self.message(message);
+            }
+            Event::Delta(text) => self.stream.push_str(&text),
+            Event::Reset => self.stream.clear(),
+            Event::Status(text) => self.status = text,
+            Event::Error(error) => {
+                if self.status == "Opening session" {
+                    self.fatal = Some(error.clone());
+                }
+                self.status = "Needs attention".into();
+                self.approval_command = false;
+                self.message(Message::new("error", error));
+            }
+            Event::Done => {
+                self.busy = None;
+                self.busy_started = None;
+                self.approval = None;
+                self.stream.clear();
+                if self.status != "Needs attention" {
+                    self.status = "Ready".into();
+                }
+                if let Some(prompt) = self.queue.pop_front() {
+                    self.submit(prompt, requests);
+                }
+            }
+            Event::Approval(text) => {
+                self.approval_scroll = 0;
+                self.approval = Some(text);
+            }
+            Event::Sessions(sessions) => {
+                self.sessions = Some(sessions);
+                self.selection = 0;
+                self.palette = false;
+            }
+            Event::Models { models, thinking } => {
+                let selected = models.iter().position(|m| m.active).unwrap_or(0);
+                let thinking_idx = THINKING_LEVELS
+                    .iter()
+                    .position(|l| *l == thinking)
+                    .unwrap_or(0);
+                self.thinking = thinking;
+                self.picker = Some(PickerModal::Models {
+                    models,
+                    thinking_idx,
+                    selected,
+                });
+                self.palette = false;
+            }
+            Event::Thinking(level) => self.thinking = level,
+            Event::Usage { input, output } => {
+                self.tokens_in = self.tokens_in.saturating_add(input);
+                self.tokens_out = self.tokens_out.saturating_add(output);
+            }
+            Event::Tasks(tasks) => self.tasks = tasks,
+            Event::Bindings(bindings) => self.bindings = bindings,
+            Event::PasteSettings {
+                config,
+                context_window,
+                reserve_tokens,
+            } => {
+                self.paste_cfg = config;
+                self.context_window = context_window;
+                self.reserve_tokens = reserve_tokens;
+            }
+            Event::Pastes(pastes) => self.persisted_pastes = pastes,
+            Event::Exit => return false,
+        }
+        true
+    }
+    fn submit(&mut self, text: String, requests: &Sender<Request>) {
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        if text.starts_with('/') {
+            match text.as_str() {
+                "/stop" | "/retry cancel" => {
+                    if let Some(cancel) = &self.busy {
+                        cancel.set();
+                    }
+                    self.queue.clear();
+                }
+                "/retry now"
+                    if self.busy.is_some() && self.status.starts_with("Connection interrupted") =>
+                {
+                    if let Some(cancel) = &self.busy {
+                        cancel.retry_now();
+                    }
+                    self.status = "Retrying now".into();
+                }
+                "/thinking" | "/reasoning" => {
+                    let selected = THINKING_LEVELS
+                        .iter()
+                        .position(|l| *l == self.thinking)
+                        .unwrap_or(0);
+                    self.picker = Some(PickerModal::Thinking { selected });
+                }
+                "/mode" => {
+                    self.picker = Some(PickerModal::Mode {
+                        selected: self.mode.min(PERMISSION_MODES.len() - 1),
+                    });
+                }
+                "/expand" => self.details = true,
+                "/collapse" => self.details = false,
+                "/paste expand" => {
+                    self.buf.set_all_collapsed(false);
+                    self.status = "Expanded composer pastes".into();
+                }
+                "/paste collapse" => {
+                    self.buf.set_all_collapsed(true);
+                    self.status = "Collapsed composer pastes".into();
+                }
+                _ if text.starts_with("/paste edit ") => {
+                    if let Ok(id) = text["/paste edit ".len()..].trim().parse::<u64>()
+                        && let Some(paste) = self.buf.find_paste_mut(id)
+                        && let Ok(content) = paste.source.read_full()
+                    {
+                        self.paste_preview = Some(PastePreview {
+                            id,
+                            scroll: 0,
+                            editing: true,
+                            edit_text: content,
+                            copied_notice: false,
+                        });
+                    } else {
+                        self.status = "Paste not found in composer".into();
+                    }
+                }
+                "/paste preview" => {
+                    self.status = "usage: /paste preview <id>".into();
+                }
+                _ if text.starts_with("/paste preview ") => {
+                    let arg = text["/paste preview ".len()..].trim();
+                    if let Ok(id) = arg.parse::<u64>()
+                        && self.buf.pastes().iter().any(|p| p.id == id)
+                    {
+                        self.paste_preview = Some(PastePreview {
+                            id,
+                            scroll: 0,
+                            editing: false,
+                            edit_text: String::new(),
+                            copied_notice: false,
+                        });
+                    } else {
+                        let _ = requests.send(Request::Slash(text));
+                    }
+                }
+                "/tasks pane" => self.task_pane = !self.task_pane,
+                "/queue" => {
+                    let listing = if self.queue.is_empty() {
+                        "Queue is empty".to_owned()
+                    } else {
+                        self.queue
+                            .iter()
+                            .enumerate()
+                            .map(|(i, q)| format!("{}. {}", i + 1, preview(q, 120)))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    self.message(Message::new("local", listing));
+                }
+                "/queue clear" => {
+                    self.queue.clear();
+                    self.status = "Cleared follow-up queue".into();
+                }
+                _ if text.starts_with("/queue drop ") => {
+                    if let Ok(index) = text["/queue drop ".len()..].trim().parse::<usize>()
+                        && let Some(pos) = index.checked_sub(1)
+                        && pos < self.queue.len()
+                    {
+                        self.queue.remove(pos);
+                        self.status = format!("{} queued", self.queue.len());
+                    }
+                }
+                "/continue" if self.busy.is_none() && !self.approval_command => {
+                    let cancel = Cancel::default();
+                    self.busy = Some(cancel.clone());
+                    self.busy_started = Some(Instant::now());
+                    let _ = requests.send(Request::Continue(cancel));
+                }
+                _ if self.busy.is_some() || self.approval_command => {
+                    self.status = "Finish or cancel the current operation first".into()
+                }
+                _ => {
+                    self.approval_command = ["/undo", "/redo", "/rewind"]
+                        .contains(&text.split_whitespace().next().unwrap_or_default());
+                    let _ = requests.send(Request::Slash(text));
+                }
+            }
+        } else if self.busy.is_some() {
+            if self.queue.len() < 8 {
+                self.queue.push_back(text);
+                self.status = format!("{} queued · Ctrl+C cancels", self.queue.len());
+            } else {
+                self.buf.set_plain_text(text);
+                self.status = "Follow-up queue is full".into();
+            }
+        } else if !self.approval_command {
+            let cancel = Cancel::default();
+            self.busy = Some(cancel.clone());
+            self.busy_started = Some(Instant::now());
+            self.scroll = 0;
+            self.status = "Working".into();
+            let _ = requests.send(Request::Prompt(text, cancel));
+        }
+    }
+}
+
+impl State {
+    fn submit_buffer(&mut self, buf: SegmentedBuffer, requests: &Sender<Request>) {
+        if buf.pastes().is_empty() {
+            let text = buf.expand_for_model().unwrap_or_default();
+            self.submit(text, requests);
+            return;
+        }
+        let content = match buf.expand_for_model() {
+            Ok(text) => text,
+            Err(err) => {
+                self.status = format!("Paste read failed: {err}");
+                return;
+            }
+        };
+        let display = buf.display_summary(&self.paste_cfg, false);
+        let pastes = buf.paste_records().unwrap_or_default();
+        if self.busy.is_some() {
+            if self.queue.len() < 8 {
+                self.queue.push_back(content);
+                self.status = format!("{} queued · Ctrl+C cancels", self.queue.len());
+            } else {
+                self.buf = buf;
+                self.status = "Follow-up queue is full".into();
+            }
+            return;
+        }
+        if !self.approval_command {
+            self.prompt_history.push(buf);
+            self.history_index = None;
+            let cancel = Cancel::default();
+            self.busy = Some(cancel.clone());
+            self.busy_started = Some(Instant::now());
+            self.scroll = 0;
+            self.status = "Working".into();
+            let _ = requests.send(Request::PromptWithPaste {
+                content,
+                display,
+                pastes,
+                cancel,
+            });
+        }
+    }
+
+    fn handle_batch(
+        &mut self,
+        batch: Vec<event::Event>,
+        modal_open: bool,
+        requests: &Sender<Request>,
+        approvals: &Sender<bool>,
+    ) -> bool {
+        if modal_open {
+            for ev in batch {
+                match ev {
+                    event::Event::Key(key) => {
+                        if !self.key(key, requests, approvals) {
+                            return false;
+                        }
+                    }
+                    event::Event::Resize(..) => self.dirty = true,
+                    _ => {}
+                }
+            }
+            return true;
+        }
+        let pasteable_count = batch
+            .iter()
+            .filter(|ev| matches!(ev, event::Event::Key(k) if pasteable_key(k).is_some()))
+            .count();
+        let has_paste_event = batch.iter().any(|ev| matches!(ev, event::Event::Paste(_)));
+        let burst_mode = self.paste_cfg.enabled
+            && (has_paste_event || pasteable_count >= 2 || self.accumulator.pending());
+        for ev in batch {
+            match ev {
+                event::Event::Paste(text) => {
+                    self.accumulator.push(&text);
+                    self.palette = false;
+                    self.dirty = true;
+                }
+                event::Event::Key(key) if key.kind == KeyEventKind::Release => {}
+                event::Event::Key(key) => {
+                    if burst_mode && let Some(ch) = pasteable_key(&key) {
+                        let mut tmp = [0u8; 4];
+                        self.accumulator.push(ch.encode_utf8(&mut tmp));
+                        self.palette = false;
+                        self.dirty = true;
+                    } else if !self.key(key, requests, approvals) {
+                        return false;
+                    }
+                }
+                event::Event::Resize(..) => {
+                    self.flush_paste_accumulator();
+                    self.dirty = true;
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn key(&mut self, key: KeyEvent, requests: &Sender<Request>, approvals: &Sender<bool>) -> bool {
+        if key.kind == KeyEventKind::Release {
+            return true;
+        }
+        self.flush_paste_accumulator();
+        self.dirty = true;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if let Some(picker) = &mut self.picker {
+            match picker {
+                PickerModal::Models {
+                    models,
+                    thinking_idx,
+                    selected,
+                } => match key.code {
+                    KeyCode::Esc => self.picker = None,
+                    KeyCode::Up => *selected = selected.saturating_sub(1),
+                    KeyCode::Down => {
+                        *selected = (*selected + 1).min(models.len().saturating_sub(1));
+                    }
+                    KeyCode::Left => {
+                        *thinking_idx = if *thinking_idx == 0 {
+                            THINKING_LEVELS.len() - 1
+                        } else {
+                            *thinking_idx - 1
+                        };
+                    }
+                    KeyCode::Right | KeyCode::Tab => {
+                        *thinking_idx = (*thinking_idx + 1) % THINKING_LEVELS.len();
+                    }
+                    KeyCode::Enter => {
+                        let chosen_model = models.get(*selected).map(|m| m.alias.clone());
+                        let chosen_thinking = THINKING_LEVELS[*thinking_idx].to_owned();
+                        self.picker = None;
+                        if let Some(alias) = chosen_model {
+                            self.model = alias.clone();
+                            let _ = requests.send(Request::Slash(format!("/model {alias}")));
+                        }
+                        self.thinking = chosen_thinking.clone();
+                        let _ =
+                            requests.send(Request::Slash(format!("/thinking {chosen_thinking}")));
+                    }
+                    _ => {}
+                },
+                PickerModal::Thinking { selected } => match key.code {
+                    KeyCode::Esc => self.picker = None,
+                    KeyCode::Up => *selected = selected.saturating_sub(1),
+                    KeyCode::Down => {
+                        *selected = (*selected + 1).min(THINKING_LEVELS.len() - 1);
+                    }
+                    KeyCode::Enter => {
+                        let chosen = THINKING_LEVELS[*selected].to_owned();
+                        self.picker = None;
+                        self.thinking = chosen.clone();
+                        let _ = requests.send(Request::Slash(format!("/thinking {chosen}")));
+                    }
+                    _ => {}
+                },
+                PickerModal::Mode { selected } => match key.code {
+                    KeyCode::Esc => self.picker = None,
+                    KeyCode::Up => *selected = selected.saturating_sub(1),
+                    KeyCode::Down => {
+                        *selected = (*selected + 1).min(PERMISSION_MODES.len() - 1);
+                    }
+                    KeyCode::Enter => {
+                        let mode_idx = *selected;
+                        let mode_name = PERMISSION_MODES[mode_idx].0;
+                        self.picker = None;
+                        self.mode = mode_idx;
+                        let _ = requests.send(Request::Slash(format!("/mode {mode_name}")));
+                    }
+                    _ => {}
+                },
+            }
+            return true;
+        }
+        if let Some(modal) = &mut self.large_paste {
+            if modal.range_mode {
+                match key.code {
+                    KeyCode::Esc => modal.range_mode = false,
+                    KeyCode::Backspace => {
+                        modal.range_input.pop();
+                    }
+                    KeyCode::Char(c) if c.is_ascii_digit() || c == '-' => {
+                        modal.range_input.push(c);
+                    }
+                    KeyCode::Enter => {
+                        let parsed = modal
+                            .range_input
+                            .split_once('-')
+                            .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+                        if let Some((start, end)) = parsed
+                            && let Ok(sliced) = slice_lines(&modal.raw, start, end)
+                        {
+                            self.large_paste = None;
+                            let _ = self.buf.insert_paste(
+                                sliced,
+                                &self.paste_cfg,
+                                self.spill_dir.as_deref(),
+                            );
+                            self.status = format!("Inserted lines {start}-{end}");
+                        } else {
+                            self.status = "Enter range as start-end (e.g. 1-200)".into();
+                        }
+                    }
+                    _ => {}
+                }
+                return true;
+            }
+            match key.code {
+                KeyCode::Char('1') | KeyCode::Enter => {
+                    let raw = self.large_paste.take().unwrap().raw;
+                    let _ = self
+                        .buf
+                        .insert_paste(raw, &self.paste_cfg, self.spill_dir.as_deref());
+                    self.status = "Inserted full paste content".into();
+                }
+                KeyCode::Char('2') => {
+                    let raw = self.large_paste.take().unwrap().raw;
+                    let seg = crate::paste::PasteSegment::new(
+                        self.buf.next_id,
+                        raw,
+                        &self.paste_cfg,
+                        self.spill_dir.as_deref(),
+                    );
+                    let dir = self
+                        .spill_dir
+                        .clone()
+                        .unwrap_or_else(|| std::env::temp_dir().join("zyra-pastes"));
+                    if let Ok(path) = seg.write_local_ref(&dir) {
+                        self.buf.save();
+                        self.buf.insert_atom(Segment::FileRef {
+                            path: path.to_string_lossy().into_owned(),
+                            label: Some(format!("paste #{} ({} lines)", seg.id, seg.line_count)),
+                        });
+                        self.buf.next_id += 1;
+                        self.status = format!("Attached {}", path.display());
+                    } else {
+                        self.status = "Failed to write local paste file".into();
+                    }
+                }
+                KeyCode::Char('3') => {
+                    modal.range_mode = true;
+                    modal.range_input.clear();
+                }
+                KeyCode::Char('4') | KeyCode::Esc => {
+                    self.large_paste = None;
+                    self.status = "Cancelled large paste".into();
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if let Some(pv) = &mut self.paste_preview {
+            if pv.editing {
+                match key.code {
+                    KeyCode::Esc => {
+                        pv.editing = false;
+                        pv.edit_text.clear();
+                    }
+                    KeyCode::Enter if shift => pv.edit_text.push('\n'),
+                    KeyCode::Enter if ctrl => {
+                        let id = pv.id;
+                        let updated = std::mem::take(&mut pv.edit_text);
+                        self.paste_preview = None;
+                        if let Some(p) = self.buf.find_paste_mut(id) {
+                            p.update_content(updated, &self.paste_cfg, self.spill_dir.as_deref());
+                            self.status = format!("Updated paste #{id}");
+                        }
+                    }
+                    KeyCode::Char('s') if ctrl => {
+                        let id = pv.id;
+                        let updated = std::mem::take(&mut pv.edit_text);
+                        self.paste_preview = None;
+                        if let Some(p) = self.buf.find_paste_mut(id) {
+                            p.update_content(updated, &self.paste_cfg, self.spill_dir.as_deref());
+                            self.status = format!("Updated paste #{id}");
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        pv.edit_text.pop();
+                    }
+                    KeyCode::Char('j') if ctrl => pv.edit_text.push('\n'),
+                    KeyCode::Char(c) if !ctrl => pv.edit_text.push(c),
+                    _ => {}
+                }
+                return true;
+            }
+            match key.code {
+                KeyCode::Esc => self.paste_preview = None,
+                KeyCode::Up => pv.scroll = pv.scroll.saturating_sub(1),
+                KeyCode::Down => pv.scroll = pv.scroll.saturating_add(1),
+                KeyCode::PageUp => pv.scroll = pv.scroll.saturating_sub(12),
+                KeyCode::PageDown => pv.scroll = pv.scroll.saturating_add(12),
+                KeyCode::Home => pv.scroll = 0,
+                KeyCode::End => {
+                    if let Some(p) = self.buf.pastes().into_iter().find(|p| p.id == pv.id) {
+                        pv.scroll = p.line_count.saturating_sub(1);
+                    }
+                }
+                KeyCode::Char('e') => {
+                    let id = pv.id;
+                    if let Some(p) = self.buf.pastes().into_iter().find(|p| p.id == id)
+                        && let Ok(text) = p.source.read_full()
+                    {
+                        pv.editing = true;
+                        pv.edit_text = text;
+                    }
+                }
+                KeyCode::Char('c') => {
+                    let id = pv.id;
+                    if let Some(p) = self.buf.pastes().into_iter().find(|p| p.id == id)
+                        && let Ok(text) = p.source.read_full()
+                    {
+                        self.pending_osc52 = Some(osc52_copy_sequence(&text));
+                        pv.copied_notice = true;
+                        self.status = format!("Copied paste #{id} via OSC 52");
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if ctrl && key.code == KeyCode::Char('c') {
+            if !self.buf.is_empty() {
+                self.buf.clear();
+                self.palette = false;
+                self.last_interrupt = None;
+                self.status = "Cleared input (Ctrl+Z to undo)".into();
+                self.draft_at = Some(Instant::now());
+                return true;
+            }
+            if self
+                .last_interrupt
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+            {
+                return false;
+            }
+            self.last_interrupt = Some(Instant::now());
+            self.queue.clear();
+            let interrupted = self.busy.is_some();
+            if let Some(cancel) = &self.busy {
+                cancel.set();
+            }
+            if self.approval.take().is_some() {
+                let _ = approvals.send(false);
+            }
+            self.status = if interrupted {
+                "Interrupted · Ctrl+C again to exit".into()
+            } else {
+                "Ctrl+C again to exit".into()
+            };
+            return true;
+        }
+        if self.approval.is_some() {
+            match key.code {
+                KeyCode::Char('y' | 'Y') => {
+                    self.approval = None;
+                    let _ = approvals.send(true);
+                }
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                    self.approval = None;
+                    let _ = approvals.send(false);
+                }
+                KeyCode::Up => self.approval_scroll = self.approval_scroll.saturating_sub(1),
+                KeyCode::Down => self.approval_scroll = self.approval_scroll.saturating_add(1),
+                KeyCode::PageUp => self.approval_scroll = self.approval_scroll.saturating_sub(10),
+                KeyCode::PageDown => self.approval_scroll = self.approval_scroll.saturating_add(10),
+                _ => {}
+            }
+            return true;
+        }
+        if let Some(sessions) = &self.sessions {
+            match key.code {
+                KeyCode::Esc => self.sessions = None,
+                KeyCode::Up => self.selection = self.selection.saturating_sub(1),
+                KeyCode::Down => {
+                    self.selection = (self.selection + 1).min(sessions.len().saturating_sub(1))
+                }
+                KeyCode::Enter => {
+                    if self.buf.is_empty()
+                        && self.status.starts_with("Connection interrupted")
+                        && let Some(cancel) = &self.busy
+                    {
+                        cancel.retry_now();
+                        self.status = "Retrying now".into();
+                        return true;
+                    }
+                    if let Some(session) = sessions.get(self.selection) {
+                        let _ = requests.send(Request::Select(session.id.clone()));
+                        self.sessions = None;
+                    }
+                }
+                KeyCode::Char('/') => {
+                    self.sessions = None;
+                    self.buf.set_plain_text("/history search ".into());
+                }
+                KeyCode::Char('p') => {
+                    if let Some(session) = sessions.get(self.selection) {
+                        let cmd = if session.pinned { "/unpin" } else { "/pin" };
+                        let _ = requests.send(Request::Slash(format!("{cmd} {}", session.id)));
+                        let _ = requests.send(Request::Slash("/sessions --all".into()));
+                    }
+                }
+                KeyCode::Char('a') => {
+                    if let Some(session) = sessions.get(self.selection) {
+                        let cmd = if session.archived {
+                            "/unarchive"
+                        } else {
+                            "/archive"
+                        };
+                        let _ = requests.send(Request::Slash(format!("{cmd} {}", session.id)));
+                        let _ = requests.send(Request::Slash("/sessions --all".into()));
+                    }
+                }
+                KeyCode::Char('d') => {
+                    if let Some(session) = sessions.get(self.selection) {
+                        let _ = requests
+                            .send(Request::Slash(format!("/delete-session {}", session.id)));
+                        let _ = requests.send(Request::Slash("/sessions --all".into()));
+                    }
+                }
+                KeyCode::Char('f') => {
+                    if let Some(session) = sessions.get(self.selection) {
+                        let _ = requests.send(Request::Select(session.id.clone()));
+                        let _ = requests.send(Request::Slash("/fork".into()));
+                        self.sessions = None;
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if ctrl {
+            let custom = match key.code {
+                KeyCode::Char(c) => {
+                    let needle = format!("ctrl+{c}");
+                    self.bindings
+                        .iter()
+                        .find(|(_, v)| v.eq_ignore_ascii_case(&needle))
+                        .map(|(k, _)| k.as_str())
+                }
+                _ => None,
+            };
+            if let Some(action) = custom {
+                match action {
+                    "palette" => {
+                        self.buf.set_plain_text("/".into());
+                        self.palette = true;
+                        self.selection = 0;
+                        return true;
+                    }
+                    "details" => {
+                        self.details = !self.details;
+                        return true;
+                    }
+                    "tasks" => {
+                        self.task_pane = !self.task_pane;
+                        return true;
+                    }
+                    "search" => {
+                        self.buf.set_plain_text("/history search ".into());
+                        self.palette = false;
+                        return true;
+                    }
+                    "quit" => return false,
+                    _ => {}
+                }
+            }
+            match key.code {
+                KeyCode::Char('d') if self.buf.is_empty() => return false,
+                KeyCode::Char('t') => self.task_pane = !self.task_pane,
+                KeyCode::Char('j') => self.buf.insert_text("\n"),
+                KeyCode::Char('u') => self.buf.clear(),
+                KeyCode::Char('p') => {
+                    self.buf.set_plain_text("/".into());
+                    self.palette = true;
+                    self.selection = 0;
+                }
+                KeyCode::Char('o') => {
+                    if let Some(paste) = self.buf.focused_paste_mut() {
+                        paste.collapsed = !paste.collapsed;
+                    } else {
+                        self.details = !self.details;
+                    }
+                }
+                KeyCode::Char('r') => {
+                    self.buf.set_plain_text("/history search ".into());
+                    self.palette = false;
+                }
+                KeyCode::Char('z') => {
+                    self.buf.undo();
+                }
+                KeyCode::Char('y') => {
+                    self.buf.redo();
+                }
+                KeyCode::Left => self.buf.word_left(),
+                KeyCode::Right => self.buf.word_right(),
+                _ => {}
+            }
+        } else {
+            match key.code {
+                KeyCode::Enter if shift => self.buf.insert_text("\n"),
+                KeyCode::Enter => {
+                    if let Some(focused) = self.buf.focused_paste() {
+                        self.paste_preview = Some(PastePreview {
+                            id: focused.id,
+                            scroll: 0,
+                            editing: false,
+                            edit_text: String::new(),
+                            copied_notice: false,
+                        });
+                        return true;
+                    }
+                    let plain = self.current_plain_text();
+                    if self.palette
+                        && !COMMANDS.iter().any(|(name, _)| *name == plain)
+                        && let Some((name, _)) = palette(&plain).get(self.selection)
+                    {
+                        self.buf.set_plain_text((*name).into());
+                    }
+                    let plain = self.current_plain_text();
+                    if matches!(plain.as_str(), "/quit" | "/exit") {
+                        return false;
+                    }
+                    let submitted = std::mem::take(&mut self.buf);
+                    self.palette = false;
+                    self.submit_buffer(submitted, requests);
+                }
+                KeyCode::Esc => {
+                    if self.palette {
+                        self.palette = false;
+                    } else if let Some(cancel) = &self.busy {
+                        cancel.set();
+                        self.queue.clear();
+                        self.status = "Interrupted".into();
+                    }
+                }
+                KeyCode::Left => self.buf.move_left(),
+                KeyCode::Right => self.buf.move_right(),
+                KeyCode::Home => self.buf.home(),
+                KeyCode::End => self.buf.end(),
+                KeyCode::Backspace => self.buf.delete_back(),
+                KeyCode::Delete => self.buf.delete_forward(),
+                KeyCode::PageUp => self.scroll = (self.scroll + 10).min(10_000),
+                KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
+                KeyCode::Up if self.palette => self.selection = self.selection.saturating_sub(1),
+                KeyCode::Down if self.palette => {
+                    let plain = self.current_plain_text();
+                    self.selection =
+                        (self.selection + 1).min(palette(&plain).len().saturating_sub(1))
+                }
+                KeyCode::Up | KeyCode::Down => {
+                    let index = if key.code == KeyCode::Up {
+                        self.history_index
+                            .unwrap_or(self.prompt_history.len())
+                            .saturating_sub(1)
+                    } else {
+                        self.history_index
+                            .map_or(self.prompt_history.len(), |i| i + 1)
+                    };
+                    self.history_index = (index < self.prompt_history.len()).then_some(index);
+                    self.buf = self.prompt_history.get(index).cloned().unwrap_or_default();
+                }
+                KeyCode::BackTab if self.busy.is_none() && !self.approval_command => {
+                    self.mode = (self.mode + 1) % PERMISSION_MODES.len();
+                    let name = PERMISSION_MODES[self.mode].0;
+                    let _ = requests.send(Request::Slash(format!("/mode {name}")));
+                }
+                KeyCode::Tab if self.palette => {
+                    let plain = self.current_plain_text();
+                    if let Some((name, _)) = palette(&plain).get(self.selection) {
+                        self.buf.set_plain_text((*name).into());
+                        self.palette = false;
+                    }
+                }
+                KeyCode::Char(ch) => {
+                    self.buf.insert_text(&ch.to_string());
+                    let plain = self.current_plain_text();
+                    self.palette = self.buf.pastes().is_empty()
+                        && plain.starts_with('/')
+                        && !plain.contains(char::is_whitespace);
+                    self.selection = 0;
+                }
+                _ => {}
+            }
+        }
+        let plain = self.current_plain_text();
+        if self.palette
+            && (!self.buf.pastes().is_empty()
+                || !plain.starts_with('/')
+                || plain.contains(char::is_whitespace))
+        {
+            self.palette = false;
+        }
+        self.draft_at = Some(Instant::now());
+        true
+    }
+}
+
+pub fn run(
+    requests: Sender<Request>,
+    events: Receiver<Event>,
+    approvals: Sender<bool>,
+) -> Result<ExitSummary> {
+    terminal::enable_raw_mode()?;
+    let restore = Restore;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
+    let mut state = State {
+        project: "Workspace".into(),
+        status: "Opening session".into(),
+        mode: 1,
+        dirty: true,
+        ..State::default()
+    };
+    let theme = Theme::load();
+    let mut last_draw = Instant::now() - Duration::from_secs(1);
+    let outcome = (|| -> Result<()> {
+        'ui: loop {
+            for _ in 0..128 {
+                match events.try_recv() {
+                    Ok(event) => {
+                        if !state.event(event, &requests) {
+                            break 'ui;
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        state.fatal = Some("background worker disconnected".into());
+                        break 'ui;
+                    }
+                }
+            }
+            if state.accumulator.ready_to_flush() {
+                state.flush_paste_accumulator();
+                state.dirty = true;
+            }
+            if let Some(seq) = state.pending_osc52.take() {
+                use std::io::Write;
+                let _ = io::stdout().write_all(seq.as_bytes());
+                let _ = io::stdout().flush();
+            }
+            if state.busy.is_some() && last_draw.elapsed() >= Duration::from_millis(90) {
+                state.anim_tick = state.anim_tick.wrapping_add(1);
+                state.dirty = true;
+            }
+            if state.dirty && last_draw.elapsed() >= Duration::from_millis(16) {
+                terminal.draw(|frame| draw(frame, &state, theme))?;
+                last_draw = Instant::now();
+                state.dirty = false;
+            }
+            if state.busy.is_none()
+                && state.sessions.is_none()
+                && state.approval.is_none()
+                && state
+                    .draft_at
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(350))
+            {
+                let _ = requests.send(Request::Draft(state.buf.serialize_draft()));
+                state.draft_at = None;
+            }
+            let wait = if state.accumulator.pending() || state.busy.is_some() || state.dirty {
+                16
+            } else {
+                80
+            };
+            if event::poll(Duration::from_millis(wait))? {
+                let first = event::read()?;
+                let mut batch = vec![first];
+                while batch.len() < 4096 && event::poll(Duration::ZERO)? {
+                    batch.push(event::read()?);
+                }
+                let modal_open = state.approval.is_some()
+                    || state.sessions.is_some()
+                    || state.paste_preview.is_some()
+                    || state.large_paste.is_some()
+                    || state.picker.is_some();
+                // On Windows ConPTY / non-bracketed terminals, a multiline paste can
+                // start with a lone Enter before the next pasted character hits the queue.
+                if !modal_open
+                    && !state.accumulator.pending()
+                    && batch.len() == 1
+                    && matches!(batch[0], event::Event::Key(k) if k.kind != KeyEventKind::Release && k.code == KeyCode::Enter && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT))
+                    && state.buf.focused_paste().is_none()
+                    && event::poll(Duration::from_millis(15))?
+                {
+                    batch.push(event::read()?);
+                    while batch.len() < 4096 && event::poll(Duration::ZERO)? {
+                        batch.push(event::read()?);
+                    }
+                }
+                if !state.handle_batch(batch, modal_open, &requests, &approvals) {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Some(cancel) = &state.busy {
+        cancel.set();
+    }
+    if state.approval.is_some() {
+        let _ = approvals.send(false);
+    }
+    state.flush_paste_accumulator();
+    let _ = requests.send(Request::Draft(state.buf.serialize_draft()));
+    drop(terminal);
+    drop(restore);
+    outcome?;
+    if let Some(error) = state.fatal.take() {
+        anyhow::bail!("{error}");
+    }
+    Ok(ExitSummary {
+        session_id: state.session_id,
+        input_tokens: state.tokens_in,
+        output_tokens: state.tokens_out,
+    })
+}
+
+fn pasteable_key(key: &KeyEvent) -> Option<char> {
+    if key.kind == KeyEventKind::Release {
+        return None;
+    }
+    if key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char(c) => Some(c),
+        KeyCode::Enter => Some('\n'),
+        KeyCode::Tab => Some('\t'),
+        _ => None,
+    }
+}
+
+fn sanitize(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\t' => Some(' '),
+            '\n' => Some('\n'),
+            c if !c.is_control() => Some(c),
+            _ => None,
+        })
+        .collect()
+}
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = vec![String::new()];
+    let mut col = 0;
+    for grapheme in text.graphemes(true) {
+        if grapheme == "\n" {
+            lines.push(String::new());
+            col = 0;
+            continue;
+        }
+        let size = grapheme.width();
+        if col + size > width && col > 0 {
+            lines.push(String::new());
+            col = 0;
+        }
+        if size <= width {
+            lines.last_mut().unwrap().push_str(grapheme);
+            col += size;
+        }
+    }
+    lines
+}
+fn palette(text: &str) -> Vec<(&'static str, &'static str)> {
+    let query = text.trim_start_matches('/');
+    let mut items = COMMANDS
+        .iter()
+        .copied()
+        .filter(|(name, _)| {
+            let mut query = query.chars();
+            let mut wanted = query.next();
+            for character in name.chars() {
+                if wanted == Some(character) {
+                    wanted = query.next();
+                }
+            }
+            wanted.is_none()
+        })
+        .collect::<Vec<_>>();
+    items.sort_by_key(|(name, _)| (!name[1..].starts_with(query), *name));
+    items
+}
+
+fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
+    let area = frame.area();
+    if area.width < 6 || area.height < 5 {
+        return;
+    }
+    let composer_width = usize::from(area.width.saturating_sub(4)).max(1);
+    let compact_paste = area.width < 44;
+    let (composer_lines, cursor_pos) = render_composer(
+        &state.buf,
+        &state.paste_cfg,
+        composer_width,
+        compact_paste,
+        theme,
+    );
+    let activity_height = u16::from(state.busy.is_some());
+    let height = (composer_lines.len().clamp(1, 5) as u16 + 2)
+        .min(area.height.saturating_sub(3 + activity_height));
+    let [header, body, activity, input, status] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(activity_height),
+        Constraint::Length(height),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let (body, task_area) = if state.task_pane && body.width >= 56 {
+        let [main, pane] =
+            Layout::horizontal([Constraint::Min(30), Constraint::Length(24)]).areas(body);
+        (main, Some(pane))
+    } else {
+        (body, None)
+    };
+    let brand = if theme.ascii { " Zyra " } else { " ◈ Zyra " };
+    let branch_text = if state.branch.is_empty() {
+        String::new()
+    } else if theme.ascii {
+        format!("  [{}]", sanitize(&state.branch))
+    } else {
+        format!("  ⎇ {}", sanitize(&state.branch))
+    };
+    let max_folder = usize::from(header.width)
+        .saturating_sub(brand.width() + branch_text.width() + 2)
+        .max(4);
+    let raw_folder = sanitize(&state.project);
+    let folder = if raw_folder.width() > max_folder {
+        let mut kept = String::new();
+        let mut used = 1;
+        for ch in raw_folder.chars().rev() {
+            let w = ch.to_string().width();
+            if used + w > max_folder {
+                break;
+            }
+            kept.push(ch);
+            used += w;
+        }
+        format!("…{}", kept.chars().rev().collect::<String>())
+    } else {
+        raw_folder
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                brand,
+                Style::default()
+                    .fg(theme.purple)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" {folder}"), Style::default().fg(theme.muted)),
+            Span::styled(branch_text, Style::default().fg(theme.cyan)),
+        ])),
+        header,
+    );
+
+    let width = usize::from(body.width.saturating_sub(2));
+    let mut visible = Vec::<Line<'static>>::new();
+    if !state.stream.is_empty() {
+        let badge = if theme.ascii { "* " } else { "◈ " };
+        let mut streamed = highlight_lines(
+            &sanitize(preview(&state.stream, 48_000)),
+            width.saturating_sub(2),
+            theme,
+        );
+        for (i, line) in streamed.iter_mut().enumerate() {
+            let prefix = if i == 0 {
+                Span::styled(
+                    format!(" {badge}"),
+                    Style::default()
+                        .fg(theme.purple)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::raw("   ")
+            };
+            line.spans.insert(0, prefix);
+        }
+        visible.extend(streamed.into_iter().rev());
+        visible.push(Line::default());
+    }
+    // Build a lookup from tool_call_id -> tool name so tool cards show `● edit` instead of `Tool`.
+    let mut call_names = std::collections::HashMap::<&str, &str>::new();
+    for msg in &state.messages {
+        for call in &msg.calls {
+            call_names.insert(call.id.as_str(), call.name.as_str());
+        }
+    }
+    let needed = usize::from(body.height) + state.scroll;
+    for message in state.messages.iter().rev() {
+        if visible.len() >= needed {
+            break;
+        }
+        if message.role == "user" {
+            let text = message
+                .display
+                .clone()
+                .unwrap_or_else(|| message.content.clone());
+            let gutter = if theme.ascii { "> " } else { "› " };
+            let mut lines = wrap(&sanitize(preview(&text, 48_000)), width.saturating_sub(3));
+            if lines.is_empty() {
+                lines.push(String::new());
+            }
+            let rendered: Vec<Line<'static>> = lines
+                .into_iter()
+                .enumerate()
+                .map(|(i, content)| {
+                    let prefix = if i == 0 {
+                        Span::styled(
+                            format!(" {gutter}"),
+                            Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD),
+                        )
+                    } else {
+                        Span::raw("   ")
+                    };
+                    Line::from(vec![
+                        prefix,
+                        Span::styled(content, Style::default().fg(Color::White)),
+                    ])
+                })
+                .collect();
+            visible.extend(rendered.into_iter().rev());
+            visible.push(Line::default());
+            continue;
+        }
+        if message.role == "tool" {
+            let decoded = serde_json::from_str::<serde_json::Value>(&message.content).ok();
+            let failed = decoded.as_ref().is_some_and(|v| {
+                v.get("error").is_some() || v["exit_code"].as_i64().is_some_and(|c| c != 0)
+            });
+            let tool_name = message
+                .call_id
+                .as_deref()
+                .and_then(|id| call_names.get(id).copied())
+                .unwrap_or("tool");
+            let dot = if theme.ascii {
+                if failed { "!" } else { "*" }
+            } else {
+                "●"
+            };
+            let dot_color = if failed { theme.amber } else { theme.green };
+            let summary = if state.details {
+                decoded
+                    .as_ref()
+                    .and_then(|v| serde_json::to_string_pretty(v).ok())
+                    .unwrap_or_else(|| message.content.clone())
+            } else {
+                tool_label(decoded.as_ref())
+            };
+            let connector = if theme.ascii { "  \\ " } else { "  └ " };
+            let detail_lines: Vec<Line<'static>> = wrap(
+                &sanitize(preview(&summary, 16_000)),
+                width.saturating_sub(4),
+            )
+            .into_iter()
+            .enumerate()
+            .map(|(i, part)| {
+                Line::from(vec![
+                    Span::styled(
+                        if i == 0 { connector } else { "    " },
+                        Style::default().fg(theme.border_dim),
+                    ),
+                    Span::styled(
+                        part,
+                        Style::default().fg(if failed { theme.amber } else { theme.muted }),
+                    ),
+                ])
+            })
+            .collect();
+            visible.extend(detail_lines.into_iter().rev());
+            visible.push(Line::from(vec![
+                Span::styled(format!(" {dot} "), Style::default().fg(dot_color)),
+                Span::styled(
+                    tool_name.to_owned(),
+                    Style::default()
+                        .fg(if failed { theme.amber } else { Color::Reset })
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            visible.push(Line::default());
+            continue;
+        }
+        if message.role == "assistant" && message.content.is_empty() && !message.calls.is_empty() {
+            if state.details {
+                let tools = message
+                    .calls
+                    .iter()
+                    .map(|call| format!("{} {}", call.name, preview(&call.arguments, 2400)))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                visible.extend(
+                    wrap(&sanitize(&tools), width.saturating_sub(2))
+                        .into_iter()
+                        .map(|l| Line::styled(format!("  {l}"), Style::default().fg(theme.muted)))
+                        .rev(),
+                );
+                visible.push(Line::default());
+            }
+            continue;
+        }
+        let (badge, color, text) = match message.role.as_str() {
+            "assistant" => {
+                let text = if message.calls.is_empty() || !state.details {
+                    message.content.clone()
+                } else {
+                    let tools = message
+                        .calls
+                        .iter()
+                        .map(|call| format!("{} {}", call.name, preview(&call.arguments, 2400)))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    format!("{}\n{}", message.content, tools)
+                };
+                (if theme.ascii { "* " } else { "◈ " }, theme.purple, text)
+            }
+            "error" => (
+                if theme.ascii { "! " } else { "▲ " },
+                theme.red,
+                message.content.clone(),
+            ),
+            _ => (
+                if theme.ascii { "- " } else { "· " },
+                theme.muted,
+                message.content.clone(),
+            ),
+        };
+        let mut rendered = highlight_lines(
+            &sanitize(preview(&text, 48_000)),
+            width.saturating_sub(2),
+            theme,
+        );
+        for (i, line) in rendered.iter_mut().enumerate() {
+            let prefix = if i == 0 {
+                Span::styled(
+                    format!(" {badge}"),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::raw("   ")
+            };
+            line.spans.insert(0, prefix);
+        }
+        visible.extend(rendered.into_iter().rev());
+        visible.push(Line::default());
+    }
+    if visible.is_empty() {
+        visible.push(Line::styled(
+            "Ask about this workspace or type / for commands.",
+            Style::default().fg(theme.muted),
+        ));
+    }
+    let scroll = state.scroll.min(visible.len().saturating_sub(1));
+    let mut visible = visible
+        .into_iter()
+        .skip(scroll)
+        .take(body.height.into())
+        .collect::<Vec<_>>();
+    visible.reverse();
+    frame.render_widget(Paragraph::new(visible), body);
+    if let Some(pane) = task_area {
+        let mut lines = Vec::new();
+        if state.tasks.is_empty() {
+            lines.push(Line::styled(
+                "No tasks (/tasks add ...)",
+                Style::default().fg(theme.muted),
+            ));
+        } else {
+            for (idx, task) in state.tasks.iter().enumerate() {
+                let done = task["done"] == true;
+                let title = sanitize(task["title"].as_str().unwrap_or_default());
+                lines.push(Line::styled(
+                    format!(
+                        "{} {}. {}",
+                        if done { "[x]" } else { "[ ]" },
+                        idx + 1,
+                        title
+                    ),
+                    Style::default().fg(if done { theme.green } else { Color::Reset }),
+                ));
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(lines).block(
+                Block::default()
+                    .title(" Tasks (Ctrl+T) ")
+                    .borders(Borders::ALL)
+                    .border_type(theme.border())
+                    .border_style(Style::default().fg(theme.purple)),
+            ),
+            pane,
+        );
+    }
+
+    if state.busy.is_some() && activity.height > 0 {
+        let frames: &[&str] = if theme.ascii {
+            &["-", "\\", "|", "/"]
+        } else {
+            &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+        };
+        let spinner = frames[state.anim_tick % frames.len()];
+        let label = sanitize(&state.status);
+        let label = if label.is_empty() || label == "Ready" {
+            "Working…".to_owned()
+        } else if label == "Working" {
+            let dots = ".".repeat((state.anim_tick / 3) % 4);
+            format!("Working{dots}")
+        } else {
+            label
+        };
+        let elapsed = state
+            .busy_started
+            .map_or(0.0, |t| t.elapsed().as_secs_f32());
+        let elapsed_str = if elapsed >= 60.0 {
+            format!(
+                "{}m {:02}s",
+                (elapsed / 60.0) as u64,
+                (elapsed % 60.0) as u64
+            )
+        } else {
+            format!("{elapsed:.1}s")
+        };
+        let mut spans = vec![
+            Span::styled(
+                format!(" {spinner} "),
+                Style::default()
+                    .fg(theme.purple)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                label,
+                Style::default()
+                    .fg(theme.purple)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" · {elapsed_str}"),
+                Style::default().fg(theme.muted),
+            ),
+        ];
+        if activity.width >= 48 {
+            spans.push(Span::styled(
+                " · esc to interrupt",
+                Style::default().fg(theme.muted),
+            ));
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), activity);
+    }
+
+    let (row, col) = cursor_pos;
+    let rows = usize::from(input.height.saturating_sub(2));
+    let first = row.saturating_sub(rows.saturating_sub(1));
+    let gutter_glyph = if theme.ascii { "> " } else { "› " };
+    let border_color = theme.mode_color(state.mode);
+    let gutter_color = if state.mode == 1 {
+        theme.purple
+    } else {
+        border_color
+    };
+    let block = Block::default()
+        .borders(Borders::TOP | Borders::BOTTOM)
+        .border_type(BorderType::Plain)
+        .border_style(Style::default().fg(border_color));
+    let display_lines: Vec<Line<'static>> = if state.buf.is_empty() {
+        let hint = if area.width < 52 {
+            "Ask Zyra or type /…"
+        } else {
+            "Ask Zyra anything, paste code, or type / for commands…"
+        };
+        vec![Line::from(vec![
+            Span::styled(
+                format!(" {gutter_glyph}"),
+                Style::default()
+                    .fg(gutter_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(hint, Style::default().fg(theme.muted)),
+        ])]
+    } else {
+        composer_lines
+            .into_iter()
+            .skip(first)
+            .take(rows)
+            .enumerate()
+            .map(|(i, mut line)| {
+                let prefix = if first + i == 0 {
+                    Span::styled(
+                        format!(" {gutter_glyph}"),
+                        Style::default()
+                            .fg(gutter_color)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Span::raw("   ")
+                };
+                line.spans.insert(0, prefix);
+                line
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(display_lines).block(block), input);
+    if rows > 0
+        && state.approval.is_none()
+        && state.sessions.is_none()
+        && state.paste_preview.is_none()
+        && state.large_paste.is_none()
+        && state.picker.is_none()
+    {
+        frame.set_cursor_position((
+            input.x + 3 + (col as u16).min(input.width.saturating_sub(4)),
+            input.y + 1 + ((row - first) as u16).min(input.height.saturating_sub(3)),
+        ));
+    }
+    let mode = ["Plan", "Ask", "Edit", "Auto", "YOLO"][state.mode.min(4)];
+    let status_text = sanitize(&state.status);
+    let paste_tok = if !state.buf.pastes().is_empty() {
+        let total = state.buf.estimated_tokens();
+        let avail = state.available_context();
+        if total > avail {
+            format!(
+                " · ⚠ ~{} tok > {}",
+                format_count(total),
+                format_count(avail)
+            )
+        } else {
+            format!(" · ~{} tok", format_count(total))
+        }
+    } else {
+        String::new()
+    };
+    let thinking_tag = if state.thinking != "default" && !state.thinking.is_empty() {
+        format!(" · think:{}", sanitize(&state.thinking))
+    } else {
+        String::new()
+    };
+    let mode_color = theme.mode_color(state.mode);
+    let mode_fg = if state.mode == 1 {
+        theme.muted
+    } else {
+        mode_color
+    };
+    let prefix_model = if area.width < 55 {
+        " ".to_owned()
+    } else {
+        format!(" {} · ", sanitize(&state.model))
+    };
+    let suffix_status = if area.width < 55 {
+        format!("{thinking_tag}{paste_tok} · {status_text}")
+    } else if state.busy.is_some() {
+        format!("{thinking_tag}{paste_tok}")
+    } else {
+        format!("{thinking_tag}{paste_tok} · {status_text}")
+    };
+    let left_len = prefix_model.width() + mode.width() + suffix_status.width();
+    let right_hint = if area.width >= 82 && state.busy.is_none() {
+        "Ctrl+P commands · /resume sessions · Shift+Tab mode "
+    } else if area.width >= 60 && state.busy.is_none() {
+        "Ctrl+P · /resume · Shift+Tab "
+    } else {
+        ""
+    };
+    let pad = usize::from(status.width).saturating_sub(left_len + right_hint.width());
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(prefix_model, Style::default().fg(theme.muted)),
+            Span::styled(
+                mode,
+                Style::default().fg(mode_fg).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                suffix_status,
+                Style::default().fg(if paste_tok.contains('⚠') {
+                    theme.amber
+                } else {
+                    theme.muted
+                }),
+            ),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(right_hint, Style::default().fg(theme.border_dim)),
+        ])),
+        status,
+    );
+    if state.palette {
+        let plain = state.current_plain_text();
+        let items = palette(&plain);
+        let count = usize::from(area.height.saturating_sub(6))
+            .clamp(1, 6)
+            .min(items.len());
+        if count > 0 {
+            let height = count as u16 + 2;
+            let popup = Rect {
+                x: area.x + 1,
+                y: input.y.saturating_sub(height),
+                width: area.width.saturating_sub(2).min(64),
+                height,
+            };
+            let start = state.selection.saturating_sub(count.saturating_sub(1));
+            let lines = items
+                .into_iter()
+                .enumerate()
+                .skip(start)
+                .take(count)
+                .map(|(i, (name, description))| {
+                    Line::styled(
+                        format!(
+                            "{} {:<13} {}",
+                            if i == state.selection { ">" } else { " " },
+                            name,
+                            description
+                        ),
+                        Style::default().fg(if i == state.selection {
+                            theme.purple
+                        } else {
+                            theme.muted
+                        }),
+                    )
+                })
+                .collect();
+            modal(frame, popup, " Commands ", lines, theme);
+        }
+    }
+    if let Some(sessions) = &state.sessions {
+        let popup = center(area, 76, 20);
+        let mut lines = vec![Line::styled(
+            "Enter resume · p pin · a archive · f fork · d delete · / search · Esc close",
+            Style::default().fg(theme.muted),
+        )];
+        let count = usize::from(popup.height.saturating_sub(4)) / 2;
+        let start = state.selection.saturating_sub(count.saturating_sub(1));
+        for (index, session) in sessions.iter().enumerate().skip(start).take(count) {
+            let marker = if session.pinned { "★ " } else { "" };
+            let archived = if session.archived { " [archived]" } else { "" };
+            lines.push(Line::styled(
+                format!(
+                    "{} {}{}{}",
+                    if index == state.selection { ">" } else { " " },
+                    marker,
+                    sanitize(&session.title),
+                    archived
+                ),
+                Style::default().fg(if index == state.selection {
+                    theme.purple
+                } else {
+                    Color::Reset
+                }),
+            ));
+            let snippet = if session.preview.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", sanitize(&session.preview))
+            };
+            lines.push(Line::styled(
+                format!(
+                    "  {} · {}{}",
+                    sanitize(&session.model),
+                    preview(&session.id, 8),
+                    preview(&snippet, 40)
+                ),
+                Style::default().fg(theme.muted),
+            ));
+        }
+        if sessions.is_empty() {
+            lines.push(Line::from("No matching sessions"));
+        }
+        modal(frame, popup, " Resume session ", lines, theme);
+    }
+    if let Some(approval) = &state.approval {
+        let popup = center(area, 84, 22);
+        let mut lines = vec![Line::styled(
+            "Y approve · N deny · ↑↓ scroll",
+            Style::default().fg(theme.amber),
+        )];
+        let wrapped = wrap(
+            &sanitize(approval),
+            usize::from(popup.width.saturating_sub(2)),
+        );
+        let rows = usize::from(popup.height.saturating_sub(3));
+        let start = state
+            .approval_scroll
+            .min(wrapped.len().saturating_sub(rows));
+        lines.extend(wrapped.into_iter().skip(start).take(rows).map(Line::from));
+        modal(frame, popup, " Approval required ", lines, theme);
+    }
+    if let Some(pv) = &state.paste_preview {
+        let popup = center(area, 88, 24);
+        let rows = usize::from(popup.height.saturating_sub(4)).max(1);
+        let mut lines = Vec::new();
+        if pv.editing {
+            lines.push(Line::styled(
+                "Editing paste · Ctrl+S save · Shift+Enter newline · Esc cancel",
+                Style::default().fg(theme.amber),
+            ));
+            let wrapped = wrap(
+                &strip_terminal_escapes(&pv.edit_text),
+                usize::from(popup.width.saturating_sub(2)).max(1),
+            );
+            let start = wrapped.len().saturating_sub(rows);
+            lines.extend(wrapped.into_iter().skip(start).take(rows).map(Line::from));
+            modal(
+                frame,
+                popup,
+                &format!(" Edit Paste #{} ", pv.id),
+                lines,
+                theme,
+            );
+        } else if let Some(paste) = state.buf.pastes().into_iter().find(|p| p.id == pv.id) {
+            let lang = paste.language.as_deref().unwrap_or("text");
+            let copied = if pv.copied_notice { " · copied!" } else { "" };
+            lines.push(Line::styled(
+                format!(
+                    "{} lines · {} · ~{} tok · {lang}{copied}   ↑↓ scroll · e edit · c copy · Esc close",
+                    format_count(paste.line_count),
+                    format_size(paste.byte_size),
+                    format_count(paste.estimated_tokens)
+                ),
+                Style::default().fg(theme.muted),
+            ));
+            let start = pv.scroll.min(paste.line_count.saturating_sub(1));
+            let visible_lines = paste
+                .source
+                .read_line_range(start, rows)
+                .unwrap_or_default();
+            let gutter = paste.line_count.to_string().len().max(2);
+            let max_code_width = usize::from(popup.width.saturating_sub(gutter as u16 + 4)).max(1);
+            for (offset, raw_line) in visible_lines.into_iter().enumerate() {
+                let line_no = format!("{:>width$} │ ", start + offset + 1, width = gutter);
+                let safe =
+                    preview(&strip_terminal_escapes(&raw_line), max_code_width * 2).to_owned();
+                let mut spans = vec![Span::styled(line_no, Style::default().fg(theme.muted))];
+                if state.paste_cfg.syntax_highlighting && paste.language.is_some() {
+                    spans.extend(highlight_code_spans(&safe, theme));
+                } else {
+                    spans.push(Span::raw(safe));
+                }
+                lines.push(Line::from(spans));
+            }
+            modal(
+                frame,
+                popup,
+                &format!(" Paste #{} Preview ", pv.id),
+                lines,
+                theme,
+            );
+        }
+    }
+    if let Some(lp) = &state.large_paste {
+        let popup = center(area, 72, 12);
+        let mut lines = vec![
+            Line::styled(
+                format!(
+                    "Paste has {} lines (~{} tokens), exceeding available context ({}).",
+                    format_count(lp.line_count),
+                    format_count(lp.estimated_tokens),
+                    format_count(state.available_context())
+                ),
+                Style::default().fg(theme.amber),
+            ),
+            Line::default(),
+            Line::from("  [1] Send full content (never truncates)"),
+            Line::from("  [2] Attach as a local text reference"),
+            Line::from("  [3] Select line ranges"),
+            Line::from("  [4] Cancel (Esc)"),
+        ];
+        if lp.range_mode {
+            lines.push(Line::default());
+            lines.push(Line::styled(
+                format!("  Line range (start-end): {}_", lp.range_input),
+                Style::default().fg(theme.purple),
+            ));
+        }
+        modal(frame, popup, " Large paste ", lines, theme);
+    }
+    if let Some(picker) = &state.picker {
+        match picker {
+            PickerModal::Models {
+                models,
+                thinking_idx,
+                selected,
+            } => {
+                let popup = center(area, 76, 18);
+                let mut lines = vec![Line::styled(
+                    "↑↓ model · ←→/Tab thinking · Enter apply · Esc close",
+                    Style::default().fg(theme.muted),
+                )];
+                let thinking_spans =
+                    std::iter::once(Span::styled("Thinking: ", Style::default().fg(theme.muted)))
+                        .chain(THINKING_LEVELS.iter().enumerate().flat_map(|(i, level)| {
+                            let active = i == *thinking_idx;
+                            vec![
+                                Span::styled(
+                                    format!(" {level} "),
+                                    Style::default()
+                                        .fg(if active {
+                                            theme.paste_focus_fg
+                                        } else {
+                                            theme.muted
+                                        })
+                                        .bg(if active {
+                                            theme.paste_focus_bg
+                                        } else {
+                                            Color::Reset
+                                        })
+                                        .add_modifier(if active {
+                                            Modifier::BOLD
+                                        } else {
+                                            Modifier::empty()
+                                        }),
+                                ),
+                                Span::raw(" "),
+                            ]
+                        }))
+                        .collect::<Vec<_>>();
+                lines.push(Line::from(thinking_spans));
+                lines.push(Line::default());
+                let max_rows = usize::from(popup.height.saturating_sub(5)).max(1);
+                let start = selected.saturating_sub(max_rows.saturating_sub(1));
+                for (i, model) in models.iter().enumerate().skip(start).take(max_rows) {
+                    let is_sel = i == *selected;
+                    let marker = if model.active {
+                        if theme.ascii { "*" } else { "●" }
+                    } else {
+                        " "
+                    };
+                    let ctx_k = model.context_window / 1024;
+                    let arrow = if is_sel { ">" } else { " " };
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("{arrow} {marker} {} ", sanitize(&model.alias)),
+                            Style::default()
+                                .fg(if is_sel { theme.purple } else { Color::Reset })
+                                .add_modifier(if is_sel || model.active {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                        ),
+                        Span::styled(
+                            format!("{} · {ctx_k}k", sanitize(&model.id)),
+                            Style::default().fg(theme.muted),
+                        ),
+                    ]));
+                }
+                if models.is_empty() {
+                    lines.push(Line::styled(
+                        "No models configured",
+                        Style::default().fg(theme.muted),
+                    ));
+                }
+                modal(frame, popup, " Select model & thinking ", lines, theme);
+            }
+            PickerModal::Thinking { selected } => {
+                let popup = center(area, 56, 12);
+                let mut lines = vec![
+                    Line::styled(
+                        "↑↓ select · Enter apply · Esc close",
+                        Style::default().fg(theme.muted),
+                    ),
+                    Line::default(),
+                ];
+                let descs = [
+                    "Use model profile setting",
+                    "Disable reasoning / thinking",
+                    "Fast, light reasoning",
+                    "Balanced reasoning depth",
+                    "Deepest reasoning effort",
+                ];
+                for (i, level) in THINKING_LEVELS.iter().enumerate() {
+                    let is_sel = i == *selected;
+                    let is_active = *level == state.thinking;
+                    let marker = if is_active {
+                        if theme.ascii { "*" } else { "●" }
+                    } else {
+                        " "
+                    };
+                    let arrow = if is_sel { ">" } else { " " };
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("{arrow} {marker} {:<8}", level),
+                            Style::default()
+                                .fg(if is_sel { theme.purple } else { Color::Reset })
+                                .add_modifier(if is_sel || is_active {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                        ),
+                        Span::styled(descs[i], Style::default().fg(theme.muted)),
+                    ]));
+                }
+                modal(frame, popup, " Thinking level ", lines, theme);
+            }
+            PickerModal::Mode { selected } => {
+                let popup = center(area, 64, 11);
+                let mut lines = vec![
+                    Line::styled(
+                        "↑↓ select · Enter apply · Esc close",
+                        Style::default().fg(theme.muted),
+                    ),
+                    Line::default(),
+                ];
+                for (i, (name, desc)) in PERMISSION_MODES.iter().enumerate() {
+                    let is_sel = i == *selected;
+                    let is_active = i == state.mode;
+                    let marker = if is_active {
+                        if theme.ascii { "*" } else { "●" }
+                    } else {
+                        " "
+                    };
+                    let arrow = if is_sel { ">" } else { " " };
+                    let row_color = theme.mode_color(i);
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("{arrow} {marker} {:<13}", name),
+                            Style::default()
+                                .fg(if i == 1 && !is_sel {
+                                    Color::Reset
+                                } else {
+                                    row_color
+                                })
+                                .add_modifier(if is_sel || is_active {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                        ),
+                        Span::styled(*desc, Style::default().fg(theme.muted)),
+                    ]));
+                }
+                modal(frame, popup, " Permission mode ", lines, theme);
+            }
+        }
+    }
+}
+
+fn highlight_code_spans(line: &str, theme: Theme) -> Vec<Span<'static>> {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("//") || trimmed.starts_with('#') {
+        return vec![Span::styled(
+            line.to_owned(),
+            Style::default().fg(theme.muted),
+        )];
+    }
+    let mut spans = Vec::new();
+    for token in line.split_inclusive(|c: char| !c.is_alphanumeric() && c != '_') {
+        let word = token.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_');
+        let is_kw = matches!(
+            word,
+            "fn" | "let"
+                | "mut"
+                | "pub"
+                | "struct"
+                | "enum"
+                | "impl"
+                | "trait"
+                | "return"
+                | "match"
+                | "if"
+                | "else"
+                | "for"
+                | "while"
+                | "use"
+                | "def"
+                | "class"
+                | "import"
+                | "from"
+                | "const"
+                | "func"
+                | "async"
+                | "await"
+        );
+        if is_kw {
+            spans.push(Span::styled(
+                word.to_owned(),
+                Style::default().fg(theme.purple),
+            ));
+            let rest = &token[word.len()..];
+            if !rest.is_empty() {
+                spans.push(Span::styled(
+                    rest.to_owned(),
+                    Style::default().fg(theme.cyan),
+                ));
+            }
+        } else {
+            spans.push(Span::styled(
+                token.to_owned(),
+                Style::default().fg(theme.cyan),
+            ));
+        }
+    }
+    spans
+}
+
+fn render_composer(
+    buf: &SegmentedBuffer,
+    cfg: &PasteConfig,
+    width: usize,
+    compact: bool,
+    theme: Theme,
+) -> (Vec<Line<'static>>, (usize, usize)) {
+    let width = width.max(1);
+    let mut lines: Vec<Vec<Span<'static>>> = vec![Vec::new()];
+    let mut col = 0usize;
+    let mut cursor_row = 0usize;
+    let mut cursor_col = 0usize;
+    let push_text = |text: &str,
+                     lines: &mut Vec<Vec<Span<'static>>>,
+                     col: &mut usize,
+                     cursor_here: Option<usize>,
+                     cursor_row: &mut usize,
+                     cursor_col: &mut usize| {
+        let mut byte_idx = 0usize;
+        for grapheme in text.graphemes(true) {
+            if cursor_here == Some(byte_idx) {
+                *cursor_row = lines.len() - 1;
+                *cursor_col = *col;
+            }
+            if grapheme == "\n" {
+                lines.push(Vec::new());
+                *col = 0;
+            } else {
+                let w = grapheme.width();
+                if *col + w > width && *col > 0 {
+                    lines.push(Vec::new());
+                    *col = 0;
+                }
+                if w <= width {
+                    lines
+                        .last_mut()
+                        .unwrap()
+                        .push(Span::raw(grapheme.to_owned()));
+                    *col += w;
+                }
+            }
+            byte_idx += grapheme.len();
+        }
+        if cursor_here == Some(byte_idx) {
+            *cursor_row = lines.len() - 1;
+            *cursor_col = *col;
+        }
+    };
+    for (seg_idx, seg) in buf.segments.iter().enumerate() {
+        let is_focused = buf.cursor.seg == seg_idx;
+        match seg {
+            Segment::Text(text) => {
+                let safe = strip_terminal_escapes(text);
+                let cursor_here = is_focused.then_some(buf.cursor.off.min(safe.len()));
+                push_text(
+                    &safe,
+                    &mut lines,
+                    &mut col,
+                    cursor_here,
+                    &mut cursor_row,
+                    &mut cursor_col,
+                );
+            }
+            Segment::Paste(p) => {
+                if !p.collapsed {
+                    let preview_body = p
+                        .source
+                        .read_line_range(0, 6)
+                        .unwrap_or_default()
+                        .join("\n");
+                    let safe = strip_terminal_escapes(&preview_body);
+                    let label = format!("{} ", p.placeholder(cfg, compact));
+                    let style = Style::default()
+                        .fg(theme.purple)
+                        .bg(if is_focused {
+                            theme.paste_focus_bg
+                        } else {
+                            theme.paste_bg
+                        })
+                        .add_modifier(Modifier::BOLD);
+                    if is_focused {
+                        cursor_row = lines.len() - 1;
+                        cursor_col = col;
+                    }
+                    lines.last_mut().unwrap().push(Span::styled(label, style));
+                    lines.push(Vec::new());
+                    col = 0;
+                    push_text(
+                        &safe,
+                        &mut lines,
+                        &mut col,
+                        None,
+                        &mut cursor_row,
+                        &mut cursor_col,
+                    );
+                    if p.line_count > 6 {
+                        lines.push(vec![Span::styled(
+                            format!("… (+{} more lines)", format_count(p.line_count - 6)),
+                            Style::default().fg(theme.muted),
+                        )]);
+                    }
+                    lines.push(Vec::new());
+                    col = 0;
+                    continue;
+                }
+                let raw_pill = p.placeholder(cfg, compact);
+                let pill = format!(" {raw_pill} ");
+                let needs_gap = col > 0
+                    && lines
+                        .last()
+                        .and_then(|l| l.last())
+                        .is_some_and(|s| !s.content.ends_with(' '));
+                let gap = usize::from(needs_gap);
+                let w = pill.width();
+                if col + gap + w > width && col > 0 {
+                    lines.push(Vec::new());
+                    col = 0;
+                } else if needs_gap {
+                    lines.last_mut().unwrap().push(Span::raw(" "));
+                    col += 1;
+                }
+                if is_focused {
+                    cursor_row = lines.len() - 1;
+                    cursor_col = col;
+                }
+                let style = Style::default()
+                    .fg(if is_focused {
+                        theme.paste_focus_fg
+                    } else {
+                        theme.paste_fg
+                    })
+                    .bg(if is_focused {
+                        theme.paste_focus_bg
+                    } else {
+                        theme.paste_bg
+                    })
+                    .add_modifier(if is_focused {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    });
+                lines.last_mut().unwrap().push(Span::styled(pill, style));
+                col += w;
+            }
+            Segment::FileRef { .. } | Segment::ImageRef { .. } => {
+                let pill = seg.display_label(cfg, compact);
+                let w = pill.width();
+                if col + w > width && col > 0 {
+                    lines.push(Vec::new());
+                    col = 0;
+                }
+                if is_focused {
+                    cursor_row = lines.len() - 1;
+                    cursor_col = col;
+                }
+                let style = Style::default().fg(theme.cyan).bg(if is_focused {
+                    theme.paste_focus_bg
+                } else {
+                    theme.paste_bg
+                });
+                lines.last_mut().unwrap().push(Span::styled(pill, style));
+                col += w;
+            }
+        }
+    }
+    (
+        lines.into_iter().map(Line::from).collect(),
+        (cursor_row, cursor_col),
+    )
+}
+
+fn highlight_lines(text: &str, width: usize, theme: Theme) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    let mut in_code = false;
+    for raw in wrap(text, width) {
+        let trimmed = raw.trim_start();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            out.push(Line::styled(raw, Style::default().fg(theme.muted)));
+            continue;
+        }
+        if !in_code {
+            out.push(Line::from(render_inline_markdown(&raw, theme)));
+            continue;
+        }
+        if trimmed.starts_with("//") || trimmed.starts_with('#') {
+            out.push(Line::styled(raw, Style::default().fg(theme.muted)));
+            continue;
+        }
+        let mut spans = Vec::new();
+        for token in raw.split_inclusive(|c: char| !c.is_alphanumeric() && c != '_') {
+            let word = token.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_');
+            let is_kw = matches!(
+                word,
+                "fn" | "let"
+                    | "mut"
+                    | "pub"
+                    | "struct"
+                    | "enum"
+                    | "impl"
+                    | "trait"
+                    | "return"
+                    | "match"
+                    | "if"
+                    | "else"
+                    | "for"
+                    | "while"
+                    | "use"
+                    | "def"
+                    | "class"
+                    | "import"
+                    | "from"
+                    | "const"
+                    | "func"
+                    | "async"
+                    | "await"
+            );
+            if is_kw {
+                spans.push(Span::styled(
+                    word.to_owned(),
+                    Style::default().fg(theme.purple),
+                ));
+                let rest = &token[word.len()..];
+                if !rest.is_empty() {
+                    spans.push(Span::styled(
+                        rest.to_owned(),
+                        Style::default().fg(theme.cyan),
+                    ));
+                }
+            } else {
+                spans.push(Span::styled(
+                    token.to_owned(),
+                    Style::default().fg(theme.cyan),
+                ));
+            }
+        }
+        out.push(Line::from(spans));
+    }
+    out
+}
+
+fn render_inline_markdown(text: &str, theme: Theme) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let next_code = rest.find('`');
+        let next_bold = rest.find("**");
+        if let Some(c) = next_code
+            && next_bold.is_none_or(|b| c < b)
+        {
+            if c > 0 {
+                spans.push(Span::raw(rest[..c].to_owned()));
+            }
+            let after = &rest[c + 1..];
+            if let Some(end) = after.find('`') {
+                spans.push(Span::styled(
+                    after[..end].to_owned(),
+                    Style::default().fg(theme.cyan),
+                ));
+                rest = &after[end + 1..];
+            } else {
+                spans.push(Span::raw(rest[c..].to_owned()));
+                break;
+            }
+        } else if let Some(b) = next_bold {
+            if b > 0 {
+                spans.push(Span::raw(rest[..b].to_owned()));
+            }
+            let after = &rest[b + 2..];
+            if let Some(end) = after.find("**") {
+                spans.push(Span::styled(
+                    after[..end].to_owned(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ));
+                rest = &after[end + 2..];
+            } else {
+                spans.push(Span::raw(rest[b..].to_owned()));
+                break;
+            }
+        } else {
+            spans.push(Span::raw(rest.to_owned()));
+            break;
+        }
+    }
+    if spans.is_empty() {
+        spans.push(Span::raw(String::new()));
+    }
+    spans
+}
+
+fn tool_label(value: Option<&serde_json::Value>) -> String {
+    let Some(v) = value else {
+        return "Result available · Ctrl+O".into();
+    };
+    if let Some(reason) = v["error"].as_str() {
+        return reason.into();
+    }
+    if let Some(id) = v["checkpoint"].as_str() {
+        return format!("Checkpoint {} · /diff {}", preview(id, 8), id);
+    }
+    if let Some(ms) = v["elapsed_ms"].as_u64() {
+        let out_hint = v["raw_output_id"]
+            .as_str()
+            .map(|id| format!(" · /output {id}"))
+            .unwrap_or_default();
+        return format!("{} · {ms} ms{out_hint}", v["exit_code"]);
+    }
+    if let Some(matches) = v["matches"].as_array() {
+        return format!("{} matches", matches.len());
+    }
+    if let Some(lines) = v["lines"].as_array() {
+        return format!(
+            "{} · {} lines",
+            v["path"].as_str().unwrap_or_default(),
+            lines.len()
+        );
+    }
+    "Result available · Ctrl+O".into()
+}
+fn center(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width.saturating_sub(2));
+    let height = height.min(area.height.saturating_sub(2));
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
+fn modal(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    title: &str,
+    lines: Vec<Line<'static>>,
+    theme: Theme,
+) {
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_type(theme.border())
+                .border_style(Style::default().fg(theme.purple)),
+        ),
+        area,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn editor_moves_over_emoji_and_thai_clusters() {
+        let mut buf = SegmentedBuffer::default();
+        buf.insert_text("ก้👩‍💻界");
+        buf.move_left();
+        assert_eq!(buf.cursor.off, "ก้👩‍💻".len());
+        buf.move_left();
+        assert_eq!(buf.cursor.off, "ก้".len());
+        buf.delete_back();
+        assert_eq!(buf.expand_for_model().unwrap(), "👩‍💻界");
+        buf.undo();
+        assert_eq!(buf.expand_for_model().unwrap(), "ก้👩‍💻界");
+    }
+    #[test]
+    fn draws_after_resize_to_forty_columns() {
+        let mut terminal = Terminal::new(TestBackend::new(90, 30)).unwrap();
+        let mut state = State::default();
+        let theme = Theme::load();
+        state.message(Message::new("assistant", "ไทย 中文 👩‍💻\n".repeat(120)));
+        state
+            .buf
+            .insert_text("a long mobile prompt that wraps without overflowing");
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        terminal.backend_mut().resize(40, 10);
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let frame = terminal.backend().buffer();
+        assert_eq!(frame.area.width, 40);
+        let text: String = frame.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("a long mobile"));
+    }
+
+    #[test]
+    fn renders_animated_working_indicator_above_composer() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        let mut state = State {
+            busy: Some(Cancel::default()),
+            busy_started: Some(Instant::now()),
+            status: "Working".into(),
+            anim_tick: 6,
+            ..State::default()
+        };
+        let theme = Theme::load();
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("Working.."));
+        assert!(rendered.contains("esc to interrupt"));
+        state.anim_tick = 9;
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let rendered2: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered2.contains("Working..."));
+    }
+
+    #[test]
+    fn renders_collapsed_paste_pill_on_narrow_mobile_and_preview_modal() {
+        let mut terminal = Terminal::new(TestBackend::new(36, 12)).unwrap();
+        let mut state = State::default();
+        let theme = Theme::load();
+        state.buf.insert_text("Explain: ");
+        let id = state
+            .buf
+            .insert_paste(
+                "fn main() {\n    let x = 1;\n    let y = 2;\n    let z = 3;\n}\n".into(),
+                &state.paste_cfg,
+                None,
+            )
+            .unwrap();
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains(&format!("#{id}")));
+        state.paste_preview = Some(PastePreview {
+            id,
+            scroll: 0,
+            editing: false,
+            edit_text: String::new(),
+            copied_notice: false,
+        });
+        terminal.backend_mut().resize(80, 20);
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let preview_text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(preview_text.contains("Preview"));
+        assert!(preview_text.contains("fn main"));
+    }
+
+    #[test]
+    fn large_paste_modal_opens_instead_of_truncating() {
+        let mut state = State {
+            context_window: 100,
+            reserve_tokens: 50,
+            ..State::default()
+        };
+        let huge = "abcde\n".repeat(100);
+        state.ingest_paste(huge.clone());
+        assert!(state.large_paste.is_some());
+        assert_eq!(state.large_paste.as_ref().unwrap().raw, huge);
+    }
+
+    #[test]
+    fn interrupted_paste_flushes_safely_on_resize_or_key() {
+        let mut state = State::default();
+        state.accumulator.push("1\n2\n");
+        state.accumulator.push("3\n4\n5\n");
+        state.flush_paste_accumulator();
+        assert_eq!(state.buf.pastes().len(), 1);
+        assert_eq!(state.buf.expand_for_model().unwrap(), "1\n2\n3\n4\n5\n");
+    }
+
+    #[test]
+    fn non_bracketed_multiline_key_burst_collapses_without_submitting() {
+        let (req_tx, req_rx) = std::sync::mpsc::channel();
+        let (app_tx, _app_rx) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        let sample = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6";
+        let batch: Vec<event::Event> = sample
+            .chars()
+            .map(|c| {
+                let code = if c == '\n' {
+                    KeyCode::Enter
+                } else {
+                    KeyCode::Char(c)
+                };
+                event::Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+            })
+            .collect();
+        assert!(state.handle_batch(batch, false, &req_tx, &app_tx));
+        // Must NOT have submitted any request!
+        assert!(req_rx.try_recv().is_err());
+        assert!(state.accumulator.pending());
+        state.flush_paste_accumulator();
+        assert_eq!(state.buf.pastes().len(), 1);
+        assert_eq!(state.buf.pastes()[0].line_count, 6);
+        assert_eq!(state.buf.expand_for_model().unwrap(), sample);
+    }
+
+    #[test]
+    fn normal_enter_with_windows_release_event_submits_normally() {
+        let (req_tx, req_rx) = std::sync::mpsc::channel();
+        let (app_tx, _app_rx) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        state.buf.insert_text("hello");
+        let press =
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Press);
+        let release =
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Release);
+        assert!(state.handle_batch(
+            vec![event::Event::Key(press), event::Event::Key(release)],
+            false,
+            &req_tx,
+            &app_tx
+        ));
+        assert!(matches!(req_rx.try_recv().unwrap(), Request::Prompt(p, _) if p == "hello"));
+        assert!(state.buf.pastes().is_empty());
+    }
+
+    #[test]
+    fn highlights_code_blocks_and_links_tool_outputs() {
+        let theme = Theme::load();
+        let lines = highlight_lines("```rust\nfn main() {}\n```", 40, theme);
+        assert_eq!(lines.len(), 3);
+        let label = tool_label(Some(&serde_json::json!({
+            "exit_code": 0,
+            "elapsed_ms": 12,
+            "raw_output_id": "abc123"
+        })));
+        assert!(label.contains("/output abc123"));
+        let cp = tool_label(Some(&serde_json::json!({"checkpoint": "deadbeef1234"})));
+        assert!(cp.contains("/diff deadbeef1234"));
+    }
+
+    #[test]
+    fn model_and_thinking_picker_renders_and_cycles() {
+        let (req_tx, req_rx) = std::sync::mpsc::channel();
+        let (app_tx, _app_rx) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        state.event(
+            Event::Models {
+                models: vec![
+                    ModelInfo {
+                        alias: "demo-flash".into(),
+                        provider: "mock".into(),
+                        id: "demo/flash-model".into(),
+                        context_window: 65536,
+                        reasoning: None,
+                        active: true,
+                    },
+                    ModelInfo {
+                        alias: "fast".into(),
+                        provider: "mock".into(),
+                        id: "fast-id".into(),
+                        context_window: 32768,
+                        reasoning: Some("low".into()),
+                        active: false,
+                    },
+                ],
+                thinking: "default".into(),
+            },
+            &req_tx,
+        );
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        let theme = Theme::load();
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("Select model & thinking"));
+        assert!(rendered.contains("demo-flash"));
+        // Cycle thinking right twice (default -> off -> low) and move down to second model
+        state.key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &req_tx,
+            &app_tx,
+        );
+        state.key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &req_tx,
+            &app_tx,
+        );
+        state.key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &req_tx,
+            &app_tx,
+        );
+        state.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &req_tx,
+            &app_tx,
+        );
+        assert!(state.picker.is_none());
+        assert_eq!(state.model, "fast");
+        assert_eq!(state.thinking, "low");
+        assert!(matches!(req_rx.try_recv().unwrap(), Request::Slash(s) if s == "/model fast"));
+        assert!(matches!(req_rx.try_recv().unwrap(), Request::Slash(s) if s == "/thinking low"));
+    }
+
+    #[test]
+    fn ctrl_c_clears_chatbox_and_esc_interrupts_busy_turn() {
+        let (req_tx, _req_rx) = std::sync::mpsc::channel();
+        let (app_tx, _app_rx) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        state.buf.insert_text("draft message");
+        let keep_running = state.key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &req_tx,
+            &app_tx,
+        );
+        assert!(keep_running);
+        assert!(state.buf.is_empty());
+        assert!(state.buf.undo());
+        assert_eq!(state.buf.expand_for_model().unwrap(), "draft message");
+
+        // Esc cancels active work and clears queue
+        let cancel = Cancel::default();
+        state.busy = Some(cancel.clone());
+        state.queue.push_back("follow-up".into());
+        assert!(state.key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &req_tx,
+            &app_tx
+        ));
+        assert!(cancel.active());
+        assert!(state.queue.is_empty());
+        assert_eq!(state.status, "Interrupted");
+
+        // Double Ctrl+C on empty prompt exits
+        state.buf.clear();
+        state.last_interrupt = None;
+        assert!(state.key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &req_tx,
+            &app_tx
+        ));
+        assert!(!state.key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &req_tx,
+            &app_tx
+        ));
+    }
+}

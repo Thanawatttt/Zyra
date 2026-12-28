@@ -1,0 +1,62 @@
+﻿[agent]
+default_model = "local"
+permission_mode = "ask"
+max_tool_rounds = 40
+fallback_models = []
+
+[providers.local]
+type = "openai-compatible"
+base_url = "http://127.0.0.1:11434/v1"
+# api_key_env = "MY_PROVIDER_API_KEY"
+# proxy = "http://127.0.0.1:8080"
+
+# [providers.local.headers]
+# X-Project = "zyra"
+
+[models.local]
+provider = "local"
+id = "qwen2.5-coder:7b"
+context_window = 32768
+max_output_tokens = 4096
+stream = true
+# parallel_tool_calls = true
+# reasoning = "medium"
+
+[retry]
+enabled = true
+max_attempts = 10
+initial_delay_ms = 2000
+max_delay_ms = 60000
+budget_ms = 240000
+stream_idle_timeout_ms = 120000
+connect_timeout_ms = 20000
+respect_retry_after = true
+jitter = true
+
+[context]
+auto_compact = true
+compact_threshold = 0.85
+preserve_recent_turns = 8
+
+[permissions]
+auto_programs = []
+denied_programs = []
+protected_paths = []
+
+# [lsp.rs]
+# program = "rust-analyzer"
+# language_id = "rust"
+# timeout_ms = 30000
+
+[tui.paste]
+enabled = true
+auto_collapse = true
+min_lines = 5
+min_characters = 500
+show_line_count = true
+show_size = false
+show_tokens = false
+syntax_highlighting = true
+persist_history = true
+disk_spill_threshold_mb = 2
+

@@ -1,0 +1,485 @@
+use crate::{
+    config::{Hook, Hooks, LanguageServer, Mode, Permissions, ProcessPolicy, redact},
+    editing::{self, Change},
+    process,
+    store::{Claim, Store},
+    syntax,
+    wire::{Call, Cancel},
+    workspace::{Workspace, field, number, preview, text_file},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{collections::HashSet, path::PathBuf};
+
+const READ_ONLY: &[&str] = &["explore", "search", "read"];
+
+pub fn schemas() -> Vec<Value> {
+    let string = json!({"type":"string"});
+    let integer = json!({"type":"integer"});
+    let boolean = json!({"type":"boolean"});
+    let array = json!({"type":"array","items":{"type":"object"}});
+    [
+        ("explore","Rank workspace paths by query; respects ignore files.",
+            json!({"query":string,"glob":string,"limit":integer}),vec![]),
+        ("search","Search text. Regex is opt-in. Paginate with offset.",
+            json!({"query":string,"glob":string,"regex":boolean,"case_sensitive":boolean,"whole_word":boolean,"offset":integer,"limit":integer}),vec!["query"]),
+        ("read","Read anchored lines or Tree-sitter symbols. Keep the full revision for edits.",
+            json!({"path":string,"start":integer,"limit":integer,"symbol":string,"operation":{"enum":["lines","symbols"]},"max_bytes":integer}),vec!["path"]),
+        ("edit","Revision-checked changes. Use operations with op, anchor (line:hash), end, before, old, patch and/or text. Ops: replace_line/range, insert_before/after, delete_line/range, move_range, replace_exact, apply_patch, append, prepend, create_file, delete_file, rename_file (to). For multi-file edits send files (each with path, revision, operations).",
+            json!({"path":string,"revision":string,"operations":array,"files":array}),vec![]),
+        ("refactor","Replace a unique AST symbol (symbol,text), or rename via configured LSP (operation=lsp_rename,line,column,new_name). Full revision required. Positions are one-based Unicode characters.",
+            json!({"path":string,"revision":string,"symbol":string,"text":string,"operation":{"enum":["replace_symbol","lsp_rename"]},"line":integer,"column":integer,"new_name":string}),vec!["path","revision"]),
+        ("execute","Run a direct executable with arguments, or a native stages pipeline ({program,args}[]) without a shell. Paths are workspace-relative. Output is bounded and archived.",
+            json!({"program":string,"args":{"type":"array","items":string},"stages":array,"cwd":string,"timeout_ms":integer,"stdin":string}),vec![]),
+        ("verify","Run a verification command and return compressed stdout/stderr with exit status.",
+            json!({"program":string,"args":{"type":"array","items":string},"cwd":string,"timeout_ms":integer}),vec!["program"]),
+        ("checkpoint","List edit checkpoints or view a checkpoint diff by ID.",
+            json!({"id":string}),vec![]),
+        ("batch","Run independent explore, search or read operations, each with a tool field. Ordered results.",
+            json!({"operations":array}),vec!["operations"]),
+    ].into_iter().map(|(name,description,properties,required)|json!({
+        "type":"function","function":{"name":name,"description":description,
+        "parameters":{"type":"object","properties":properties,"required":required}}
+    })).collect()
+}
+
+pub struct Dispatcher<'a> {
+    pub workspace: &'a Workspace,
+    pub store: &'a mut Store,
+    pub session: &'a str,
+    pub turn: &'a str,
+    pub mode: Mode,
+    pub permissions: &'a Permissions,
+    pub process_policy: &'a ProcessPolicy,
+    pub hooks: &'a Hooks,
+    pub compression: bool,
+    pub secrets: &'a [String],
+    pub cancel: &'a Cancel,
+    pub lsp: &'a mut crate::lsp::Manager,
+    pub language_servers: &'a std::collections::BTreeMap<String, LanguageServer>,
+    pub approve: &'a mut dyn FnMut(&str) -> bool,
+}
+
+impl Dispatcher<'_> {
+    pub fn call(&mut self, call: &Call) -> Result<Value> {
+        self.cancel.check()?;
+        let effect = matches!(
+            call.name.as_str(),
+            "edit" | "refactor" | "execute" | "verify"
+        );
+        let args = call.args()?;
+        if let Claim::Return(result) = self.store.claim(self.session, self.turn, call, effect)? {
+            return Ok(result);
+        }
+        let result = self
+            .dispatch(&call.name, &args)
+            .unwrap_or_else(|err| json!({"error":err.to_string()}));
+        let result = redact_value(result, self.secrets);
+        self.store
+            .finish(self.session, self.turn, &call.id, &result)?;
+        Ok(result)
+    }
+
+    fn dispatch(&mut self, tool: &str, args: &Value) -> Result<Value> {
+        match tool {
+            "explore" | "search" | "read" => readonly(self.workspace, tool, args, self.cancel),
+            "batch" => batch(self.workspace, args, self.cancel),
+            "checkpoint" => {
+                if let Some(id) = args["id"].as_str() {
+                    let (state, changes) = self.store.checkpoint_changes(self.workspace, id)?;
+                    Ok(json!({"id":id,"state":state,"diff":diff(&changes)}))
+                } else {
+                    Ok(json!(self.store.checkpoints(self.workspace)?))
+                }
+            }
+            "edit" | "refactor" => self.edit(tool, args),
+            "execute" | "verify" => self.run_process(args),
+            _ => bail!("unknown tool"),
+        }
+    }
+
+    fn edit(&mut self, tool: &str, args: &Value) -> Result<Value> {
+        ensure!(self.mode != Mode::Plan, "plan mode blocks edits");
+        let mut changes = Vec::new();
+        if tool == "refactor" {
+            let path = field(args, "path")?;
+            let before = self.workspace.read(path)?;
+            if field(args, "revision")? != editing::revision(&before) {
+                return repair(path, &before, args, "stale_revision");
+            }
+            if args["operation"] == "lsp_rename" {
+                changes = self.lsp.rename(
+                    self.language_servers,
+                    self.workspace,
+                    path,
+                    number(args, "line", 1, usize::MAX),
+                    number(args, "column", 1, usize::MAX),
+                    field(args, "new_name")?,
+                    self.cancel,
+                )?;
+                ensure!(
+                    changes
+                        .iter()
+                        .find(|c| c.path == path)
+                        .is_none_or(|c| c.before.as_ref() == Some(&before)),
+                    "source changed during rename"
+                );
+            } else {
+                let after =
+                    syntax::replace(path, &before, field(args, "symbol")?, field(args, "text")?)?;
+                changes.push(Change {
+                    path: path.into(),
+                    before: Some(before),
+                    after: Some(after),
+                });
+            }
+        } else {
+            let files = match args.get("files") {
+                Some(files) => files
+                    .as_array()
+                    .context("files must be an array")?
+                    .as_slice(),
+                None => std::slice::from_ref(args),
+            };
+            ensure!(
+                !files.is_empty() && files.len() <= 16,
+                "expected 1–16 file entries"
+            );
+            for file in files {
+                self.cancel.check()?;
+                let path = field(file, "path")?;
+                let before = self.workspace.state(path)?;
+                let operations = file["operations"]
+                    .as_array()
+                    .context("operations must be an array")?;
+                let only = operations.first().filter(|_| operations.len() == 1);
+                if let Some(op) = only.filter(|v| v["op"] == "create_file") {
+                    ensure!(before.is_none(), "file already exists");
+                    let text = field(op, "text")?;
+                    ensure!(
+                        !text.contains('\0') && text.len() as u64 <= crate::workspace::MAX_FILE,
+                        "invalid file contents"
+                    );
+                    changes.push(Change {
+                        path: path.into(),
+                        before: None,
+                        after: Some(text.as_bytes().to_vec()),
+                    });
+                    continue;
+                }
+                let before = before.context("file does not exist")?;
+                text_file(&before)?;
+                if field(file, "revision")? != editing::revision(&before) {
+                    return repair(path, &before, file, "stale_revision");
+                }
+                let after = match only.map(|op| &op["op"]).and_then(Value::as_str) {
+                    Some("delete_file") => None,
+                    Some("rename_file") => {
+                        let to = field(only.unwrap(), "to")?;
+                        ensure!(
+                            self.workspace.state(to)?.is_none(),
+                            "rename destination exists"
+                        );
+                        changes.push(Change {
+                            path: to.into(),
+                            before: None,
+                            after: Some(before.clone()),
+                        });
+                        None
+                    }
+                    Some("apply_patch") => Some(editing::apply_unified_patch(
+                        &before,
+                        field(file, "revision")?,
+                        field(only.unwrap(), "patch")?,
+                    )?),
+                    _ => match editing::apply(&before, field(file, "revision")?, operations) {
+                        Ok(after) => Some(after),
+                        Err(err) if err.to_string() == "stale_anchor" => {
+                            return repair(path, &before, file, "stale_anchor");
+                        }
+                        Err(err) => return Err(err),
+                    },
+                };
+                changes.push(Change {
+                    path: path.into(),
+                    before: Some(before),
+                    after,
+                });
+            }
+        }
+        changes.retain(|c| c.before != c.after);
+        if changes.is_empty() {
+            return Ok(json!({"status":"unchanged"}));
+        }
+        let destructive = changes.iter().any(|c| c.after.is_none());
+        if self.mode != Mode::Yolo && (self.mode == Mode::Ask || destructive) {
+            let prompt = redact(diff(&changes), self.secrets);
+            ensure!((self.approve)(&prompt), "edit approval denied");
+        }
+        self.cancel.check()?;
+        run_hooks(
+            &self.hooks.pre_edit,
+            self.workspace.root(),
+            self.cancel,
+            &self.permissions.denied_programs,
+        )?;
+        let checkpoint = self.store.edit(self.session, self.workspace, &changes)?;
+        let _ = run_hooks(
+            &self.hooks.post_edit,
+            self.workspace.root(),
+            self.cancel,
+            &self.permissions.denied_programs,
+        );
+        Ok(
+            json!({"checkpoint":checkpoint,"files":changes.iter().map(|c|json!({
+            "path":c.path,"revision":c.after.as_ref().map(|data|editing::revision(data))
+        })).collect::<Vec<_>>(),"diff":diff(&changes)}),
+        )
+    }
+
+    fn run_process(&mut self, args: &Value) -> Result<Value> {
+        ensure!(
+            self.mode != Mode::Plan,
+            "plan mode blocks command execution"
+        );
+        let cwd = match args["cwd"].as_str() {
+            Some(path) if path != "." && !path.is_empty() => self.workspace.resolve(path, false)?,
+            _ => PathBuf::from(self.workspace.root()),
+        };
+        ensure!(cwd.is_dir(), "command cwd must be a directory");
+        run_hooks(
+            &self.hooks.pre_command,
+            &cwd,
+            self.cancel,
+            &self.permissions.denied_programs,
+        )?;
+        let capture = if let Some(stages) = args.get("stages").and_then(Value::as_array) {
+            ensure!(!stages.is_empty(), "pipeline requires at least one stage");
+            let mut all_allowed = self.mode == Mode::Auto || self.mode == Mode::Yolo;
+            for stage in stages {
+                let program = field(stage, "program")?;
+                process::validate_program(program, &self.permissions.denied_programs)?;
+                all_allowed = all_allowed
+                    && (self.mode == Mode::Yolo
+                        || self
+                            .permissions
+                            .auto_programs
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(program)));
+            }
+            if !all_allowed {
+                let preview = json!({"stages":stages,"cwd":args["cwd"]});
+                let preview = redact(preview.to_string(), self.secrets);
+                ensure!((self.approve)(&preview), "pipeline approval denied");
+            }
+            process::run_pipeline(stages, &cwd, args["timeout_ms"].as_u64(), self.cancel)?
+        } else {
+            let program = field(args, "program")?;
+            process::validate_program(program, &self.permissions.denied_programs)?;
+            let allowed = self.mode == Mode::Yolo
+                || (self.mode == Mode::Auto
+                    && self
+                        .permissions
+                        .auto_programs
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(program)));
+            if !allowed {
+                let preview = json!({"program":program,"args":args["args"],"cwd":args["cwd"],"timeout_ms":args["timeout_ms"]});
+                let preview = redact(preview.to_string(), self.secrets);
+                ensure!((self.approve)(&preview), "command approval denied");
+            }
+            process::run_with_policy(args, &cwd, self.process_policy, self.cancel)?
+        };
+        let stdout = redact(capture.stdout, self.secrets);
+        let stderr = redact(capture.stderr, self.secrets);
+        let raw = self.store.save_output(self.session, &stdout, &stderr)?;
+        let out = process::summarize(&stdout, self.compression, 6_000);
+        let err = process::summarize(&stderr, self.compression, 6_000);
+        let visible_bytes = out["text"].as_str().unwrap_or_default().len()
+            + err["text"].as_str().unwrap_or_default().len();
+        Ok(
+            json!({"exit_code":capture.exit,"status":capture.cause,"elapsed_ms":capture.elapsed_ms,
+            "stdout":out,"stderr":err,"capture_truncated":capture.truncated,"raw_output_id":raw,
+            "raw_bytes":capture.bytes,"visible_bytes":visible_bytes}),
+        )
+    }
+}
+
+pub fn run_hooks(
+    hooks: &[Hook],
+    cwd: &std::path::Path,
+    cancel: &Cancel,
+    denied: &[String],
+) -> Result<()> {
+    for hook in hooks {
+        cancel.check()?;
+        process::validate_program(&hook.program, denied)?;
+        let capture = process::run(
+            &json!({
+                "program": hook.program,
+                "args": hook.args,
+                "timeout_ms": hook.timeout_ms,
+            }),
+            cwd,
+            cancel,
+        )?;
+        ensure!(
+            capture.exit == Some(0),
+            "hook {} failed (exit {:?})",
+            hook.program,
+            capture.exit
+        );
+    }
+    Ok(())
+}
+
+pub fn redact_value(value: Value, secrets: &[String]) -> Value {
+    match value {
+        Value::String(text) => Value::String(redact(text, secrets)),
+        Value::Array(values) => Value::Array(
+            values
+                .into_iter()
+                .map(|v| redact_value(v, secrets))
+                .collect(),
+        ),
+        Value::Object(object) => Value::Object(
+            object
+                .into_iter()
+                .map(|(key, v)| (redact(key, secrets), redact_value(v, secrets)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn readonly(workspace: &Workspace, tool: &str, args: &Value, cancel: &Cancel) -> Result<Value> {
+    cancel.check()?;
+    match tool {
+        "explore" => workspace.explore(
+            args["query"].as_str().unwrap_or_default(),
+            args["glob"].as_str(),
+            number(args, "limit", 40, 200),
+            cancel,
+        ),
+        "search" => workspace.search(args, cancel),
+        "read" => {
+            let path = field(args, "path")?;
+            let bytes = workspace.read(path)?;
+            if args["operation"] == "symbols" {
+                return syntax::describe(path, &bytes, args["symbol"].as_str().unwrap_or_default());
+            }
+            if let Some(symbol) = args["symbol"].as_str() {
+                let (start, limit) = syntax::range(path, &bytes, symbol)?;
+                let mut args = args.clone();
+                args["start"] = json!(start);
+                args["limit"] = json!(limit);
+                editing::anchored(path, &bytes, &args)
+            } else {
+                editing::anchored(path, &bytes, args)
+            }
+        }
+        _ => bail!("batch only accepts explore, read and search"),
+    }
+}
+
+fn batch(workspace: &Workspace, args: &Value, cancel: &Cancel) -> Result<Value> {
+    let operations = args["operations"]
+        .as_array()
+        .context("operations must be an array")?;
+    ensure!(
+        !operations.is_empty() && operations.len() <= 12,
+        "expected 1–12 operations"
+    );
+    let mut results = Vec::new();
+    for group in operations.chunks(4) {
+        cancel.check()?;
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = group
+                .iter()
+                .map(|op| {
+                    scope.spawn(move || {
+                        let result = field(op, "tool").and_then(|tool| {
+                            ensure!(
+                                READ_ONLY.contains(&tool),
+                                "batch accepts read-only operations"
+                            );
+                            readonly(workspace, tool, op, cancel)
+                        });
+                        result.unwrap_or_else(|err| json!({"error":err.to_string()}))
+                    })
+                })
+                .collect();
+            results.extend(workers.into_iter().map(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|_| json!({"error":"batch worker stopped"}))
+            }));
+        });
+    }
+    Ok(json!({"results":results}))
+}
+
+fn repair(path: &str, bytes: &[u8], args: &Value, kind: &str) -> Result<Value> {
+    let expected = args["operations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|op| op["anchor"].as_str());
+    let line = expected
+        .and_then(|s| s.split_once(':'))
+        .and_then(|(number, _)| number.parse::<usize>().ok())
+        .unwrap_or(1);
+    let context = editing::anchored(
+        path,
+        bytes,
+        &json!({"start":line.saturating_sub(2).max(1),"limit":5,"max_bytes":2000}),
+    )?;
+    Ok(
+        json!({"error":kind,"path":path,"expected":expected,"current_revision":context["revision"],"nearby_lines":context["lines"]}),
+    )
+}
+
+pub fn diff(changes: &[Change]) -> String {
+    let mut output = String::new();
+    let mut paths = HashSet::new();
+    for change in changes {
+        if !paths.insert(&change.path) {
+            continue;
+        }
+        let before = change
+            .before
+            .as_deref()
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .unwrap_or_default();
+        let after = change
+            .after
+            .as_deref()
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .unwrap_or_default();
+        if before.len().saturating_add(after.len()) > 128 * 1024 {
+            output.push_str(&format!(
+                "{}\nFile too large for preview. {} → {} bytes.\n",
+                change.path,
+                before.len(),
+                after.len()
+            ));
+        } else {
+            let diff = similar::TextDiff::from_lines(before, after);
+            let patch = diff
+                .unified_diff()
+                .context_radius(2)
+                .header(&format!("a/{}", change.path), &format!("b/{}", change.path))
+                .to_string();
+            output.push_str(preview(&patch, 8000));
+            if patch.len() > 8000 {
+                output.push_str("\n[diff preview truncated]\n");
+            }
+        }
+        if output.len() > 24_000 {
+            output.truncate(preview(&output, 24_000).len());
+            output.push_str("\n[additional files omitted from preview]\n");
+            break;
+        }
+    }
+    output
+}
