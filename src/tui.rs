@@ -25,7 +25,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
 };
 use std::{
     collections::VecDeque,
@@ -614,6 +614,15 @@ impl State {
                 }
                 _ if self.busy.is_some() || self.approval_command => {
                     self.status = "Finish or cancel the current operation first".into()
+                }
+                _ if text == "/skill run" || text.starts_with("/skill run ") => {
+                    let cancel = Cancel::default();
+                    self.busy = Some(cancel.clone());
+                    self.busy_started = Some(Instant::now());
+                    self.scroll = 0;
+                    self.status = "Loading skill".into();
+                    let input = text["/skill run".len()..].trim().to_owned();
+                    let _ = requests.send(Request::RunSkill(input, cancel));
                 }
                 _ => {
                     self.approval_command = ["/undo", "/redo", "/rewind"]
@@ -1509,6 +1518,49 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     }
     lines
 }
+
+fn hashlines(text: &str, width: usize, compact: bool, theme: Theme) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut shown = [0; 2];
+    let mut omitted = 0;
+    for row in text.lines() {
+        let style = if row.starts_with("File: ") {
+            if omitted > 0 {
+                lines.push(Line::styled(
+                    format!("  {omitted} more changed lines"),
+                    Style::default().fg(theme.muted),
+                ));
+            }
+            shown = [0; 2];
+            omitted = 0;
+            Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD)
+        } else if row.starts_with("+ ") || row.starts_with("- ") {
+            let added = row.starts_with('+');
+            let count = &mut shown[usize::from(added)];
+            if compact && *count >= 2 {
+                omitted += 1;
+                continue;
+            }
+            *count += 1;
+            Style::default().fg(if added { theme.green } else { theme.red })
+        } else {
+            Style::default().fg(theme.muted)
+        };
+        lines.extend(
+            wrap(&sanitize(row), width)
+                .into_iter()
+                .map(|part| Line::styled(part, style)),
+        );
+    }
+    if omitted > 0 {
+        lines.push(Line::styled(
+            format!("  {omitted} more changed lines"),
+            Style::default().fg(theme.muted),
+        ));
+    }
+    lines
+}
+
 fn palette(text: &str) -> Vec<(&'static str, &'static str)> {
     let query = text.trim_start_matches('/');
     let mut items = COMMANDS
@@ -1634,6 +1686,7 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
             call_names.insert(call.id.as_str(), call.name.as_str());
         }
     }
+    let mut latest_edit = None;
     for message in state.messages.iter().rev() {
         if message.role == "user" {
             let text = message
@@ -1683,6 +1736,40 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
                 "●"
             };
             let dot_color = if failed { theme.amber } else { theme.green };
+            if let Some(result) = &decoded
+                && result["diff_format"] == "hashline"
+                && let Some(hashline) = result["diff"].as_str()
+            {
+                let files = result["files"].as_array().map_or(0, Vec::len);
+                if latest_edit.is_none() {
+                    latest_edit = result["files"][0]["path"].as_str().map(str::to_owned);
+                }
+                let mut lines = hashlines(hashline, width.saturating_sub(3), !state.details, theme);
+                let checkpoint = result["checkpoint"].as_str().unwrap_or_default();
+                let hint = if state.details { "collapse" } else { "expand" };
+                for line in wrap(
+                    &format!("/diff {} · Ctrl+O {hint}", sanitize(checkpoint)),
+                    width.saturating_sub(3),
+                ) {
+                    lines.push(Line::styled(line, Style::default().fg(theme.muted)));
+                }
+                for line in &mut lines {
+                    line.spans.insert(0, Span::raw("   "));
+                }
+                visible.extend(lines.into_iter().rev());
+                visible.push(Line::from(vec![
+                    Span::styled(format!(" {dot} "), Style::default().fg(dot_color)),
+                    Span::styled(
+                        format!(
+                            "{tool_name} · {files} {}",
+                            if files == 1 { "file" } else { "files" }
+                        ),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+                visible.push(Line::default());
+                continue;
+            }
             let summary = if state.details {
                 decoded
                     .as_ref()
@@ -1768,11 +1855,15 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
                 message.content.clone(),
             ),
         };
-        let mut rendered = highlight_lines(
-            &sanitize(preview(&text, 48_000)),
-            width.saturating_sub(2),
-            theme,
-        );
+        let mut rendered = if message.role == "local" && text.starts_with("File: ") {
+            hashlines(&text, width.saturating_sub(2), false, theme)
+        } else {
+            highlight_lines(
+                &sanitize(preview(&text, 48_000)),
+                width.saturating_sub(2),
+                theme,
+            )
+        };
         for (i, line) in rendered.iter_mut().enumerate() {
             let prefix = if i == 0 {
                 Span::styled(
@@ -1844,14 +1935,27 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
         }
     }
     if let Some(pane) = task_area {
-        let mut lines = Vec::new();
+        let done = state
+            .tasks
+            .iter()
+            .filter(|task| task["done"] == true)
+            .count();
+        let mut lines = vec![Line::styled(
+            format!("Tasks {done}/{}", state.tasks.len()),
+            Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD),
+        )];
         if state.tasks.is_empty() {
             lines.push(Line::styled(
-                "No tasks (/tasks add ...)",
+                "/tasks add <task>",
                 Style::default().fg(theme.muted),
             ));
         } else {
-            for (idx, task) in state.tasks.iter().enumerate() {
+            for (idx, task) in state
+                .tasks
+                .iter()
+                .enumerate()
+                .take(usize::from(pane.height.saturating_sub(9)))
+            {
                 let done = task["done"] == true;
                 let title = sanitize(task["title"].as_str().unwrap_or_default());
                 lines.push(Line::styled(
@@ -1865,10 +1969,23 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
                 ));
             }
         }
+        lines.push(Line::default());
+        lines.push(Line::styled(
+            format!(
+                "In {} · Out {}",
+                format_k(state.tokens_in.max(0) as usize),
+                format_k(state.tokens_out.max(0) as usize)
+            ),
+            Style::default().fg(theme.muted),
+        ));
+        if let Some(path) = latest_edit {
+            lines.push(Line::styled("Latest edit", Style::default().fg(theme.cyan)));
+            lines.push(Line::raw(sanitize(&path)));
+        }
         frame.render_widget(
-            Paragraph::new(lines).block(
+            Paragraph::new(lines).wrap(Wrap { trim: false }).block(
                 Block::default()
-                    .title(" Tasks (Ctrl+T) ")
+                    .title(" Session (Ctrl+T) ")
                     .borders(Borders::ALL)
                     .border_type(theme.border())
                     .border_style(Style::default().fg(theme.purple)),
@@ -2060,9 +2177,9 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
     let ctx_amber = ctx_pct >= 75 || paste_tok.contains('⚠');
     let left_len = prefix_model.width() + mode.width() + suffix_status.width();
     let right_hint = if area.width >= 82 && state.busy.is_none() {
-        "Ctrl+P commands · /resume sessions · Shift+Tab mode "
+        "Ctrl+P commands · Ctrl+O details · Ctrl+T session "
     } else if area.width >= 60 && state.busy.is_none() {
-        "Ctrl+P · /resume · Shift+Tab "
+        "Ctrl+P · Ctrl+O · Ctrl+T "
     } else {
         ""
     };
@@ -2179,15 +2296,20 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
             "Y approve · N deny · ↑↓ scroll",
             Style::default().fg(theme.amber),
         )];
-        let wrapped = wrap(
-            &sanitize(approval),
-            usize::from(popup.width.saturating_sub(2)),
-        );
+        let width = usize::from(popup.width.saturating_sub(2));
+        let wrapped = if approval.starts_with("File: ") {
+            hashlines(approval, width, false, theme)
+        } else {
+            wrap(&sanitize(approval), width)
+                .into_iter()
+                .map(Line::from)
+                .collect()
+        };
         let rows = usize::from(popup.height.saturating_sub(3));
         let start = state
             .approval_scroll
             .min(wrapped.len().saturating_sub(rows));
-        lines.extend(wrapped.into_iter().skip(start).take(rows).map(Line::from));
+        lines.extend(wrapped.into_iter().skip(start).take(rows));
         modal(frame, popup, " Approval required ", lines, theme);
     }
     if let Some(pv) = &state.paste_preview {
@@ -2857,6 +2979,14 @@ fn tool_label(value: Option<&serde_json::Value>) -> String {
     if let Some(id) = v["checkpoint"].as_str() {
         return format!("Checkpoint {} · /diff {}", preview(id, 8), id);
     }
+    if let Some(server) = v["server"].as_str() {
+        if let Some(tool) = v["tool"].as_str() {
+            return format!("{server}/{tool} · result available · Ctrl+O");
+        }
+        if let Some(tools) = v["result"]["tools"].as_array() {
+            return format!("{server} · {} tools · Ctrl+O", tools.len());
+        }
+    }
     if let Some(ms) = v["elapsed_ms"].as_u64() {
         let out_hint = v["raw_output_id"]
             .as_str()
@@ -2940,6 +3070,40 @@ mod tests {
         assert_eq!(frame.area.width, 40);
         let text: String = frame.content.iter().map(|cell| cell.symbol()).collect();
         assert!(text.contains("a long mobile"));
+    }
+
+    #[test]
+    fn renders_edit_paths_and_colored_hashlines_in_the_transcript() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 18)).unwrap();
+        let mut state = State::default();
+        let theme = Theme::load();
+        state.message(Message::tool(
+            "edit-call",
+            &serde_json::json!({
+                "checkpoint": "checkpoint-1",
+                "files": [{"path": "src/lib.rs"}],
+                "diff_format": "hashline",
+                "diff": "File: src/lib.rs (Edited)\n- 12:9f21 | old line\n+ 12:4c83 | new line\n",
+            }),
+        ));
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("src/lib.rs"));
+        assert!(text.contains("- 12:9f21 | old line"));
+        assert!(text.contains("+ 12:4c83 | new line"));
+        assert!(
+            buffer
+                .content
+                .iter()
+                .any(|cell| cell.symbol() == "+" && cell.fg == theme.green)
+        );
+        assert!(
+            buffer
+                .content
+                .iter()
+                .any(|cell| cell.symbol() == "-" && cell.fg == theme.red)
+        );
     }
 
     #[test]

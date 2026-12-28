@@ -114,6 +114,83 @@ fn command(root: &Path, config: &Path, data: &Path) -> Command {
 }
 
 #[test]
+fn run_skill_sends_instructions_with_the_user_task() {
+    use std::sync::mpsc;
+    use zyra::{
+        agent::{self, Event, Launch, Request},
+        wire::Cancel,
+    };
+
+    let workspace = tempfile::tempdir().unwrap();
+    let private = tempfile::tempdir().unwrap();
+    let skill = workspace.path().join(".zyra/skills/review/SKILL.md");
+    fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    fs::write(skill, "Check error paths first.").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = private.path().join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "[agent]\ndefault_model='mock'\n[providers.local]\ntype='openai-compatible'\nbase_url='http://{addr}/v1'\n[models.mock]\nprovider='local'\nid='mock'\nstream=false\n"
+        ),
+    )
+    .unwrap();
+    let server = thread::spawn(move || {
+        serve(
+            listener,
+            |_, request, connection| {
+                let content = request["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap();
+                assert!(content.contains("Review this change"));
+                assert!(content.contains("Check error paths first."));
+                complete(connection, "Review complete.", &[]);
+            },
+            1,
+        );
+    });
+    let (request, inbox) = mpsc::channel();
+    let (event, outbox) = mpsc::channel();
+    let (_approve, approvals) = mpsc::channel();
+    let launch = Launch {
+        root: workspace.path().to_owned(),
+        directory: private.path().join("data"),
+        config,
+        session: None,
+        title: None,
+        model: None,
+        yolo: false,
+    };
+    let worker = thread::spawn(move || agent::run(launch, inbox, event, approvals));
+    request
+        .send(Request::RunSkill(
+            "review Review this change".into(),
+            Cancel::default(),
+        ))
+        .unwrap();
+    let mut displayed = false;
+    loop {
+        match outbox.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Event::Message(message) if message.role == "user" => {
+                assert_eq!(
+                    message.display.as_deref(),
+                    Some("Skill: review · Review this change")
+                );
+                displayed = true;
+            }
+            Event::Error(error) => panic!("{error}"),
+            Event::Done => break,
+            _ => {}
+        }
+    }
+    assert!(displayed);
+    drop(request);
+    worker.join().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
 fn cli_recovers_stream_edits_with_hashline_and_resumes_without_replay() {
     let root = tempfile::tempdir().unwrap();
     let private = tempfile::tempdir().unwrap();
@@ -231,6 +308,17 @@ jitter=false
                         let result: Value =
                             serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
                         assert!(result["checkpoint"].is_string(), "{result}");
+                        assert_eq!(result["diff_format"], "hashline");
+                        let diff = result["diff"].as_str().unwrap();
+                        assert!(diff.contains(&format!("File: {target} (Edited)")));
+                        assert!(
+                            diff.lines()
+                                .any(|line| line.starts_with("- ") && line.ends_with("{ 0 }"))
+                        );
+                        assert!(
+                            diff.lines()
+                                .any(|line| line.starts_with("+ ") && line.ends_with("{ 42 }"))
+                        );
                         complete(
                             connection,
                             "",

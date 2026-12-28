@@ -333,3 +333,17 @@ On Windows ConPTY / non-bracketed terminals, multiline pastes can arrive as rapi
 | `cargo test --locked` | Pass (63 unit tests, 2 `mock_agent` integration tests in 6.10 s) |
 | `cargo build --release --locked` | Pass (47.31 s) |
 
+
+## Windows releases, skills, MCP, and Hashline edit review
+
+- Version tags build a Windows x64 ZIP and SHA-256 manifest. Pull requests that change the release workflow or packaging script run the Windows packaging job for validation.
+- The TUI can run installed Markdown skills with `/skill run` and expose configured stdio MCP tools to the model with the existing permission modes and tool-call ledger.
+- Edit cards and approval prompts show file paths and signed Hashline rows. The session pane shows tasks, token usage, and the latest edited file.
+- Checkpoint restoration applies the exact stored Unix mode after the portable read-only setting, so restoring a deleted executable preserves its original write permissions.
+
+### Verification
+
+- Debian 13 x86-64 with Rust 1.101.0. `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked` passed (68 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test).
+- A local mock provider and stdio MCP server verified tool discovery, an approved tool call, and prevention of process launches in Plan mode and after an Ask denial.
+- Actionlint passed. A local release-script fixture exercised creation, upload to an existing release, and rejection of missing or corrupt assets.
+- The opt-in Rust Analyzer test and release-mode benchmarks were not run.

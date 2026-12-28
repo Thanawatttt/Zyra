@@ -123,6 +123,8 @@ pub struct McpServer {
     pub program: String,
     #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_vars: Vec<String>,
     #[serde(default = "lsp_timeout")]
     pub timeout_ms: u64,
 }
@@ -441,6 +443,12 @@ impl Config {
                     .into_iter()
                     .chain(provider.headers.values().cloned())
             })
+            .chain(self.mcp.values().flat_map(|server| {
+                server
+                    .env_vars
+                    .iter()
+                    .filter_map(|name| env::var(name).ok())
+            }))
             .filter(|value| !value.is_empty())
             .collect()
     }

@@ -1,5 +1,5 @@
 use crate::{
-    config::{Hook, Hooks, LanguageServer, Mode, Permissions, ProcessPolicy, redact},
+    config::{Hook, Hooks, LanguageServer, McpServer, Mode, Permissions, ProcessPolicy, redact},
     editing::{self, Change},
     process,
     store::{Claim, Store},
@@ -9,11 +9,14 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+};
 
 const READ_ONLY: &[&str] = &["explore", "search", "read"];
 
-pub fn schemas() -> Vec<Value> {
+pub fn schemas(with_mcp: bool) -> Vec<Value> {
     let string = json!({"type":"string"});
     let integer = json!({"type":"integer"});
     let boolean = json!({"type":"boolean"});
@@ -37,7 +40,9 @@ pub fn schemas() -> Vec<Value> {
             json!({"id":string}),vec![]),
         ("batch","Run independent explore, search or read operations, each with a tool field. Ordered results.",
             json!({"operations":array}),vec!["operations"]),
-    ].into_iter().map(|(name,description,properties,required)|json!({
+        ("mcp","List configured MCP servers; set server to list its tools (optionally with cursor), or set server, tool and arguments to call a tool. External calls require permission.",
+            json!({"server":string,"cursor":string,"tool":string,"arguments":{"type":"object"}}),vec![]),
+    ].into_iter().filter(|(name, ..)| *name != "mcp" || with_mcp).map(|(name,description,properties,required)|json!({
         "type":"function","function":{"name":name,"description":description,
         "parameters":{"type":"object","properties":properties,"required":required}}
     })).collect()
@@ -57,6 +62,7 @@ pub struct Dispatcher<'a> {
     pub cancel: &'a Cancel,
     pub lsp: &'a mut crate::lsp::Manager,
     pub language_servers: &'a std::collections::BTreeMap<String, LanguageServer>,
+    pub mcp_servers: &'a BTreeMap<String, McpServer>,
     pub approve: &'a mut dyn FnMut(&str) -> bool,
 }
 
@@ -65,7 +71,7 @@ impl Dispatcher<'_> {
         self.cancel.check()?;
         let effect = matches!(
             call.name.as_str(),
-            "edit" | "refactor" | "execute" | "verify"
+            "edit" | "refactor" | "execute" | "verify" | "mcp"
         );
         let args = call.args()?;
         if let Claim::Return(result) = self.store.claim(self.session, self.turn, call, effect)? {
@@ -94,8 +100,75 @@ impl Dispatcher<'_> {
             }
             "edit" | "refactor" => self.edit(tool, args),
             "execute" | "verify" => self.run_process(args),
+            "mcp" => self.mcp(args),
             _ => bail!("unknown tool"),
         }
+    }
+
+    fn mcp(&mut self, args: &Value) -> Result<Value> {
+        let Some(alias) = args["server"].as_str() else {
+            ensure!(
+                args.as_object().is_some_and(|o| o.is_empty()),
+                "MCP server name required"
+            );
+            return Ok(json!({"servers": self.mcp_servers.keys().collect::<Vec<_>>()}));
+        };
+        let server = self.mcp_servers.get(alias).context("unknown MCP server")?;
+        ensure!(
+            self.mode != Mode::Plan,
+            "plan mode blocks MCP process execution"
+        );
+        process::validate_program(&server.program, &self.permissions.denied_programs)?;
+        let tool = args.get("tool").map(|_| field(args, "tool")).transpose()?;
+        let cursor = args
+            .get("cursor")
+            .map(|_| field(args, "cursor"))
+            .transpose()?;
+        let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        ensure!(arguments.is_object(), "MCP arguments must be an object");
+        ensure!(
+            (tool.is_some() || args.get("arguments").is_none())
+                && (tool.is_none() || cursor.is_none()),
+            "use a cursor for listing or arguments for a tool call"
+        );
+        let allowed = self.mode == Mode::Yolo
+            || (self.mode == Mode::Auto
+                && self
+                    .permissions
+                    .auto_programs
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&server.program)));
+        if !allowed {
+            let action = tool.map_or_else(
+                || format!("List tools from MCP server {alias}"),
+                |tool| format!("Call MCP tool {alias}/{tool}\n{arguments}"),
+            );
+            ensure!(
+                (self.approve)(&redact(action, self.secrets)),
+                "MCP approval denied"
+            );
+        }
+        let mut client = crate::mcp::Client::connect(server, self.cancel)?;
+        let result = match tool {
+            Some(tool) => client.call_tool(tool, arguments, self.cancel)?,
+            None => client.list_tools(cursor, self.cancel)?,
+        };
+        let result = redact_value(result, self.secrets);
+        let mut output = json!({"server": alias});
+        if let Some(tool) = tool {
+            output["tool"] = json!(tool);
+        }
+        if result["isError"] == true {
+            output["error"] = json!("MCP tool reported an error");
+        }
+        let encoded = result.to_string();
+        if encoded.len() > 16_000 {
+            output["truncated"] = json!(true);
+            output["preview"] = json!(preview(&encoded, 16_000));
+        } else {
+            output["result"] = result;
+        }
+        Ok(output)
     }
 
     fn edit(&mut self, tool: &str, args: &Value) -> Result<Value> {
@@ -212,8 +285,9 @@ impl Dispatcher<'_> {
             return Ok(json!({"status":"unchanged"}));
         }
         let destructive = changes.iter().any(|c| c.after.is_none());
+        let hashline = editing::hashline_diff(&changes);
         if self.mode != Mode::Yolo && (self.mode == Mode::Ask || destructive) {
-            let prompt = redact(diff(&changes), self.secrets);
+            let prompt = redact(hashline.clone(), self.secrets);
             ensure!((self.approve)(&prompt), "edit approval denied");
         }
         self.cancel.check()?;
@@ -233,7 +307,7 @@ impl Dispatcher<'_> {
         Ok(
             json!({"checkpoint":checkpoint,"files":changes.iter().map(|c|json!({
             "path":c.path,"revision":c.after.as_ref().map(|data|editing::revision(data))
-        })).collect::<Vec<_>>(),"diff":diff(&changes)}),
+        })).collect::<Vec<_>>(),"diff":hashline,"diff_format":"hashline"}),
         )
     }
 
