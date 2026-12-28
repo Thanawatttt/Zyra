@@ -48,7 +48,18 @@ pub fn executable(program: &str) -> Result<PathBuf> {
         .filter(|p| p.is_absolute())
         .map(|p| p.join(&name))
         .find(|p| p.is_file())
-        .with_context(|| format!("executable {program} is not on PATH"))
+        .with_context(|| {
+            #[cfg(windows)]
+            if matches!(
+                program.to_ascii_lowercase().as_str(),
+                "ls" | "cat" | "grep" | "find" | "head" | "tail" | "pwd" | "wc"
+            ) {
+                return format!(
+                    "executable {program} is not on PATH (on Windows, use the built-in explore, search, or read tools instead)"
+                );
+            }
+            format!("executable {program} is not on PATH")
+        })
 }
 
 fn drain(mut pipe: impl Read) -> (Vec<u8>, usize, bool) {

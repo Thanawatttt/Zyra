@@ -13,8 +13,8 @@ use anyhow::Result;
 use crossterm::{
     cursor::Show,
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
     },
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
@@ -155,6 +155,7 @@ impl Drop for Restore {
     fn drop(&mut self) {
         let _ = execute!(
             io::stdout(),
+            DisableMouseCapture,
             DisableBracketedPaste,
             LeaveAlternateScreen,
             Show
@@ -212,6 +213,8 @@ struct State {
     session_id: String,
     tokens_in: i64,
     tokens_out: i64,
+    context_used: usize,
+    max_scroll: std::cell::Cell<usize>,
     paste_cfg: PasteConfig,
     context_window: usize,
     reserve_tokens: usize,
@@ -260,6 +263,8 @@ impl Default for State {
             session_id: String::new(),
             tokens_in: 0,
             tokens_out: 0,
+            context_used: 0,
+            max_scroll: std::cell::Cell::new(0),
             paste_cfg: PasteConfig::default(),
             context_window: 32_768,
             reserve_tokens: 4_096,
@@ -454,6 +459,23 @@ impl State {
             Event::Usage { input, output } => {
                 self.tokens_in = self.tokens_in.saturating_add(input);
                 self.tokens_out = self.tokens_out.saturating_add(output);
+            }
+            Event::Context {
+                used,
+                window,
+                reserve,
+                compacted,
+            } => {
+                self.context_used = used;
+                self.context_window = window;
+                self.reserve_tokens = reserve;
+                if compacted {
+                    self.status = format!(
+                        "Auto-compacted · ~{} / {}",
+                        format_k(used),
+                        format_k(window)
+                    );
+                }
             }
             Event::Tasks(tasks) => self.tasks = tasks,
             Event::Bindings(bindings) => self.bindings = bindings,
@@ -702,6 +724,20 @@ impl State {
                 event::Event::Resize(..) => {
                     self.flush_paste_accumulator();
                     self.dirty = true;
+                }
+                event::Event::Mouse(mouse) => {
+                    let max_s = self.max_scroll.get();
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => {
+                            self.scroll = (self.scroll + 3).min(max_s.max(self.scroll));
+                            self.dirty = true;
+                        }
+                        MouseEventKind::ScrollDown => {
+                            self.scroll = self.scroll.saturating_sub(3);
+                            self.dirty = true;
+                        }
+                        _ => {}
+                    }
                 }
                 _ => {}
             }
@@ -1099,6 +1135,10 @@ impl State {
                     self.buf.set_plain_text("/history search ".into());
                     self.palette = false;
                 }
+                KeyCode::Up => self.scroll = (self.scroll + 1).min(self.max_scroll.get().max(1)),
+                KeyCode::Down => self.scroll = self.scroll.saturating_sub(1),
+                KeyCode::Home => self.scroll = self.max_scroll.get(),
+                KeyCode::End => self.scroll = 0,
                 KeyCode::Char('z') => {
                     self.buf.undo();
                 }
@@ -1153,8 +1193,14 @@ impl State {
                 KeyCode::End => self.buf.end(),
                 KeyCode::Backspace => self.buf.delete_back(),
                 KeyCode::Delete => self.buf.delete_forward(),
-                KeyCode::PageUp => self.scroll = (self.scroll + 10).min(10_000),
+                KeyCode::PageUp => {
+                    self.scroll = (self.scroll + 10).min(self.max_scroll.get().max(10_000));
+                }
                 KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
+                KeyCode::Up if shift => {
+                    self.scroll = (self.scroll + 1).min(self.max_scroll.get().max(10_000));
+                }
+                KeyCode::Down if shift => self.scroll = self.scroll.saturating_sub(1),
                 KeyCode::Up if self.palette => self.selection = self.selection.saturating_sub(1),
                 KeyCode::Down if self.palette => {
                     let plain = self.current_plain_text();
@@ -1217,7 +1263,12 @@ pub fn run(
     terminal::enable_raw_mode()?;
     let restore = Restore;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableMouseCapture
+    )?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
     let mut state = State {
         project: "Workspace".into(),
@@ -1328,6 +1379,14 @@ pub fn run(
         input_tokens: state.tokens_in,
         output_tokens: state.tokens_out,
     })
+}
+
+fn format_k(tokens: usize) -> String {
+    if tokens >= 1000 {
+        format!("{:.1}k", tokens as f64 / 1000.0)
+    } else {
+        tokens.to_string()
+    }
 }
 
 fn pasteable_key(key: &KeyEvent) -> Option<char> {
@@ -1505,11 +1564,7 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
             call_names.insert(call.id.as_str(), call.name.as_str());
         }
     }
-    let needed = usize::from(body.height) + state.scroll;
     for message in state.messages.iter().rev() {
-        if visible.len() >= needed {
-            break;
-        }
         if message.role == "user" {
             let text = message
                 .display
@@ -1668,14 +1723,56 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
             Style::default().fg(theme.muted),
         ));
     }
-    let scroll = state.scroll.min(visible.len().saturating_sub(1));
+    let total_lines = visible.len();
+    let view_h = usize::from(body.height).max(1);
+    let max_scroll = total_lines.saturating_sub(view_h);
+    state.max_scroll.set(max_scroll);
+    let scroll = state.scroll.min(max_scroll);
+    let has_scrollbar = total_lines > view_h && body.width >= 8;
+    let text_area = if has_scrollbar {
+        Rect {
+            width: body.width.saturating_sub(1),
+            ..body
+        }
+    } else {
+        body
+    };
     let mut visible = visible
         .into_iter()
         .skip(scroll)
-        .take(body.height.into())
+        .take(view_h)
         .collect::<Vec<_>>();
     visible.reverse();
-    frame.render_widget(Paragraph::new(visible), body);
+    frame.render_widget(Paragraph::new(visible), text_area);
+    if has_scrollbar {
+        let bar_x = body.x + body.width - 1;
+        let thumb_h = ((view_h * view_h) / total_lines).clamp(1, view_h);
+        let travel = view_h.saturating_sub(thumb_h);
+        let thumb_top = (scroll * travel)
+            .checked_div(max_scroll)
+            .map_or(travel, |offset| travel.saturating_sub(offset));
+        let track_glyph = if theme.ascii { "|" } else { "│" };
+        let thumb_glyph = if theme.ascii { "#" } else { "┃" };
+        for row_idx in 0..view_h {
+            let is_thumb = row_idx >= thumb_top && row_idx < thumb_top + thumb_h;
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    if is_thumb { thumb_glyph } else { track_glyph },
+                    Style::default().fg(if is_thumb {
+                        theme.purple
+                    } else {
+                        theme.border_dim
+                    }),
+                )),
+                Rect {
+                    x: bar_x,
+                    y: body.y + row_idx as u16,
+                    width: 1,
+                    height: 1,
+                },
+            );
+        }
+    }
     if let Some(pane) = task_area {
         let mut lines = Vec::new();
         if state.tasks.is_empty() {
@@ -1846,6 +1943,28 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
     } else {
         String::new()
     };
+    let ctx_used = state
+        .context_used
+        .saturating_add(state.buf.estimated_tokens());
+    let ctx_pct = ctx_used
+        .saturating_mul(100)
+        .checked_div(state.context_window)
+        .unwrap_or(0)
+        .min(999);
+    let ctx_tag = if state.context_window > 0 {
+        format!(
+            " · {}/{} ({ctx_pct}%)",
+            format_k(ctx_used),
+            format_k(state.context_window)
+        )
+    } else {
+        String::new()
+    };
+    let scroll_tag = if state.scroll > 0 {
+        format!(" · ↑{}", state.scroll)
+    } else {
+        String::new()
+    };
     let thinking_tag = if state.thinking != "default" && !state.thinking.is_empty() {
         format!(" · think:{}", sanitize(&state.thinking))
     } else {
@@ -1862,13 +1981,13 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
     } else {
         format!(" {} · ", sanitize(&state.model))
     };
-    let suffix_status = if area.width < 55 {
-        format!("{thinking_tag}{paste_tok} · {status_text}")
-    } else if state.busy.is_some() {
-        format!("{thinking_tag}{paste_tok}")
+    let suffix_status = if area.width < 55 || state.busy.is_some() {
+        format!("{ctx_tag}{scroll_tag}{thinking_tag}{paste_tok}")
     } else {
-        format!("{thinking_tag}{paste_tok} · {status_text}")
+        format!("{ctx_tag}{scroll_tag}{thinking_tag}{paste_tok} · {status_text}")
     };
+    let ctx_warn = ctx_pct >= 90;
+    let ctx_amber = ctx_pct >= 75 || paste_tok.contains('⚠');
     let left_len = prefix_model.width() + mode.width() + suffix_status.width();
     let right_hint = if area.width >= 82 && state.busy.is_none() {
         "Ctrl+P commands · /resume sessions · Shift+Tab mode "
@@ -1887,7 +2006,9 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
             ),
             Span::styled(
                 suffix_status,
-                Style::default().fg(if paste_tok.contains('⚠') {
+                Style::default().fg(if ctx_warn {
+                    theme.red
+                } else if ctx_amber {
                     theme.amber
                 } else {
                     theme.muted
@@ -2965,5 +3086,54 @@ mod tests {
             &req_tx,
             &app_tx
         ));
+    }
+
+    #[test]
+    fn context_meter_and_scrollbar_render_and_scroll() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+        let mut state = State {
+            context_used: 12_000,
+            context_window: 64_000,
+            model: "demo".into(),
+            ..State::default()
+        };
+        for i in 0..25 {
+            state.message(Message::new("assistant", format!("Line {i}")));
+        }
+        let theme = Theme::load();
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("12.0k/64.0k"));
+        assert!(rendered.contains("┃") || rendered.contains("#"));
+        assert!(state.max_scroll.get() > 0);
+        let (req_tx, _req_rx) = std::sync::mpsc::channel();
+        let (app_tx, _app_rx) = std::sync::mpsc::channel();
+        state.handle_batch(
+            vec![event::Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            })],
+            false,
+            &req_tx,
+            &app_tx,
+        );
+        assert_eq!(state.scroll, 3);
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let scrolled: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(scrolled.contains("↑3"));
     }
 }

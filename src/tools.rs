@@ -352,7 +352,7 @@ pub fn redact_value(value: Value, secrets: &[String]) -> Value {
     }
 }
 
-fn readonly(workspace: &Workspace, tool: &str, args: &Value, cancel: &Cancel) -> Result<Value> {
+pub fn readonly(workspace: &Workspace, tool: &str, args: &Value, cancel: &Cancel) -> Result<Value> {
     cancel.check()?;
     match tool {
         "explore" => workspace.explore(

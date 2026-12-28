@@ -268,3 +268,20 @@ On Windows ConPTY / non-bracketed terminals, multiline pastes can arrive as rapi
 - `src/agent.rs`: added `/session` alias and `Event::Usage { input, output }` emitted on provider usage.
 - `src/main.rs`: added `zyra resume --session-id <ID>` subcommand (keeping `--resume` compatible) and printed the exit summary (`zyra`, `tokens in: ... · out: ...`, `zyra resume --session-id <id>`) after leaving interactive mode.
 
+## 2026-12-29 — Parallel Batch Tools, Context Meter, Auto-Compact Notice, Scrollbar, and Windows Tool Hints
+
+### Changes
+
+- `src/agent.rs`, `src/tools.rs`: executed consecutive read-only tool calls (`explore`, `search`, `read`) in parallel via `std::thread::scope` after sequential store claims (preserving paired tool results in exact call order); exposed `tools::readonly`; added `Event::Context { used, window, reserve, compacted }` and auto-compact local notification (`Auto-compacted older context · ~X → ~Y tokens`); included runtime OS in system prompt recommending native file tools over `ls`/`cat`/`grep`/`find`.
+- `src/process.rs`: added Windows hint when `ls`/`cat`/`grep`/`find`/`head`/`tail`/`pwd`/`wc` is missing on `PATH`.
+- `src/tui.rs`: enabled mouse wheel capture (`EnableMouseCapture`/`DisableMouseCapture`) for 3-line wheel scroll, added `Shift+Up/Down`, `Ctrl+Up/Down`, `Ctrl+Home/End`, exact `max_scroll` clamping, right-edge vertical scrollbar (`│`/`┃` or `|`/`#`), `↑N` scrolled indicator, and live `<used>/<max> (<pct>%)` context meter (amber at ≥75%, red at ≥90%). Added `context_meter_and_scrollbar_render_and_scroll` test.
+
+### Verification Gates
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Pass |
+| `cargo clippy --locked --all-targets -- -D warnings` | Pass |
+| `cargo test --locked` | Pass (60 unit tests, 2 `mock_agent` integration tests in 4.23 s) |
+| `cargo build --release --locked` | Pass (28.49 s) |
+
