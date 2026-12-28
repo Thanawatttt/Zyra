@@ -126,6 +126,7 @@ struct Worker {
     history: Vec<(String, Message)>,
     secrets: Vec<String>,
     backends: HashMap<String, Backend>,
+    mcp: crate::mcp::Manager,
     lsp: crate::lsp::Manager,
     index: crate::index::Index,
     jobs: crate::process::BackgroundJobs,
@@ -208,6 +209,7 @@ impl Worker {
             history: vec![],
             secrets,
             backends: HashMap::new(),
+            mcp: crate::mcp::Manager::default(),
             lsp: crate::lsp::Manager::default(),
             index: crate::index::Index::default(),
             jobs: crate::process::BackgroundJobs::default(),
@@ -244,6 +246,7 @@ impl Worker {
         }
         if self.session != id {
             self.lock = Some(self.store.session_lock(id)?);
+            self.mcp = crate::mcp::Manager::default();
         }
         self.history = self.store.recover_messages(id)?;
         self.session = id.into();
@@ -639,6 +642,7 @@ impl Worker {
                         lsp: &mut self.lsp,
                         language_servers: &self.config.lsp,
                         mcp_servers: &self.config.mcp,
+                        mcp: &mut self.mcp,
                         approve: &mut approve,
                     };
                     dispatcher.call(call)?
@@ -958,8 +962,10 @@ impl Worker {
                         &server.program,
                         &self.config.permissions.denied_programs,
                     )?;
-                    let mut client = crate::mcp::Client::connect(server, &Cancel::default())?;
-                    let result = client.list_tools(cursor, &Cancel::default())?;
+                    let cancel = Cancel::default();
+                    let result = self.mcp.request(server_name, server, &cancel, |client| {
+                        client.list_tools(cursor, &cancel)
+                    })?;
                     let mut listing = format!("MCP tools · {server_name}");
                     for tool in result["tools"].as_array().into_iter().flatten() {
                         let name = tool["name"].as_str().unwrap_or("(unnamed)");

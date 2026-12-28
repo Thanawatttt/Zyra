@@ -164,7 +164,7 @@ timeout_ms = 15000
 
 The executable must be on `PATH`. If the server needs additional environment variables, set their values before launching Zyra and list their names in `env_vars`.
 
-Run `/mcp` to list configured servers and `/mcp tools memory` to see the server's tools. Then ask Zyra to use the named server in a prompt. Agent-initiated server processes follow the permission mode. *Plan* blocks launches, *Ask* and *Edit* prompt, and *Auto* can run allowlisted executables. MCP servers run with your local user's OS permissions.
+Run `/mcp` to list configured servers and `/mcp tools memory` to see the server's tools. Then ask Zyra to use the named server in a prompt. Zyra reuses the connection within the active session. Agent-initiated MCP calls follow the permission mode. *Plan* blocks them, *Ask* and *Edit* prompt, and *Auto* can call servers with allowlisted executables. MCP servers run with your local user's OS permissions.
 
 ## Build from source
 

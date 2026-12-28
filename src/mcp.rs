@@ -2,6 +2,7 @@ use crate::{config::McpServer, process::executable, wire::Cancel};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     io::{BufRead, BufReader, Write},
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
@@ -9,6 +10,38 @@ use std::{
 };
 
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+pub struct Manager {
+    clients: HashMap<String, Client>,
+}
+
+impl Manager {
+    pub fn request(
+        &mut self,
+        alias: &str,
+        config: &McpServer,
+        cancel: &Cancel,
+        action: impl FnOnce(&mut Client) -> Result<Value>,
+    ) -> Result<Value> {
+        cancel.check()?;
+        let result = match self.clients.entry(alias.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if entry.get_mut().child.try_wait()?.is_some() {
+                    entry.insert(Client::connect(config, cancel)?);
+                }
+                action(entry.get_mut())
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                action(entry.insert(Client::connect(config, cancel)?))
+            }
+        };
+        if result.is_err() {
+            self.clients.remove(alias);
+        }
+        result
+    }
+}
 
 pub struct Client {
     child: Child,

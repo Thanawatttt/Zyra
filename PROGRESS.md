@@ -344,6 +344,6 @@ On Windows ConPTY / non-bracketed terminals, multiline pastes can arrive as rapi
 ### Verification
 
 - Debian 13 x86-64 with Rust 1.101.0. `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked` passed (68 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test).
-- A local mock provider and stdio MCP server verified tool discovery, an approved tool call, and prevention of process launches in Plan mode and after an Ask denial.
+- A local mock provider and stdio MCP server verified tool discovery, connection reuse, an approved tool call, and prevention of process launches in Plan mode and after an Ask denial.
 - Actionlint passed. A local release-script fixture exercised creation, upload to an existing release, and rejection of missing or corrupt assets.
 - The opt-in Rust Analyzer test and release-mode benchmarks were not run.

@@ -63,6 +63,7 @@ pub struct Dispatcher<'a> {
     pub lsp: &'a mut crate::lsp::Manager,
     pub language_servers: &'a std::collections::BTreeMap<String, LanguageServer>,
     pub mcp_servers: &'a BTreeMap<String, McpServer>,
+    pub mcp: &'a mut crate::mcp::Manager,
     pub approve: &'a mut dyn FnMut(&str) -> bool,
 }
 
@@ -148,11 +149,12 @@ impl Dispatcher<'_> {
                 "MCP approval denied"
             );
         }
-        let mut client = crate::mcp::Client::connect(server, self.cancel)?;
-        let result = match tool {
-            Some(tool) => client.call_tool(tool, arguments, self.cancel)?,
-            None => client.list_tools(cursor, self.cancel)?,
-        };
+        let result = self
+            .mcp
+            .request(alias, server, self.cancel, |client| match tool {
+                Some(tool) => client.call_tool(tool, arguments, self.cancel),
+                None => client.list_tools(cursor, self.cancel),
+            })?;
         let result = redact_value(result, self.secrets);
         let mut output = json!({"server": alias});
         if let Some(tool) = tool {
