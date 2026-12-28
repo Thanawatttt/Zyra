@@ -41,13 +41,82 @@ pub fn revision(data: &[u8]) -> String {
 }
 
 fn anchor(source: &str, line: &Line, index: usize) -> String {
-    let hash = blake3::hash(&source.as_bytes()[line.range.start..line.body_end]);
+    line_anchor(&source[line.range.start..line.body_end], index)
+}
+
+fn line_anchor(body: &str, index: usize) -> String {
+    let hash = blake3::hash(body.as_bytes());
     format!(
         "{}:{:02x}{:02x}",
         index + 1,
         hash.as_bytes()[0],
         hash.as_bytes()[1]
     )
+}
+
+pub fn hashline_diff(changes: &[Change]) -> String {
+    use similar::{ChangeTag, TextDiff};
+    use std::{fmt::Write, time::Duration};
+
+    let mut output = String::new();
+    for change in changes {
+        if output.len() >= 24_000 {
+            output.push_str("[Additional files omitted]\n");
+            break;
+        }
+        let path = change.path.replace('\n', "\\n").replace('\r', "\\r");
+        let kind = match (&change.before, &change.after) {
+            (None, _) => "Created",
+            (_, None) => "Deleted",
+            _ => "Edited",
+        };
+        let _ = writeln!(output, "File: {path} ({kind})");
+        let before = change.before.as_deref().unwrap_or_default();
+        let after = change.after.as_deref().unwrap_or_default();
+        if before.len().saturating_add(after.len()) > 128 * 1024 {
+            output.push_str("[File too large for Hashline preview]\n");
+            continue;
+        }
+        let (Ok(before), Ok(after)) = (text_file(before), text_file(after)) else {
+            output.push_str("[File is not UTF-8 text]\n");
+            continue;
+        };
+        // Split on LF just as the read tool does, so both report the same anchors.
+        let old: Vec<_> = before.split_inclusive('\n').collect();
+        let new: Vec<_> = after.split_inclusive('\n').collect();
+        let diff = TextDiff::configure()
+            .timeout(Duration::from_millis(100))
+            .diff_slices(&old, &new);
+        for (row, line) in diff
+            .iter_all_changes()
+            .filter(|l| l.tag() != ChangeTag::Equal)
+            .enumerate()
+        {
+            if row >= 60 || output.len() >= 24_000 {
+                output.push_str("[Hashline preview truncated]\n");
+                break;
+            }
+            let (sign, index) = match line.tag() {
+                ChangeTag::Delete => ('-', line.old_index()),
+                ChangeTag::Insert => ('+', line.new_index()),
+                ChangeTag::Equal => continue,
+            };
+            let Some(index) = index else { continue };
+            let raw = line.value();
+            let body = raw
+                .strip_suffix('\n')
+                .map(|s| s.strip_suffix('\r').unwrap_or(s))
+                .unwrap_or(raw);
+            let shown = preview(body, 500);
+            let tail = if shown.len() < body.len() { " …" } else { "" };
+            let _ = writeln!(
+                output,
+                "{sign} {} | {shown}{tail}",
+                line_anchor(body, index)
+            );
+        }
+    }
+    output
 }
 
 pub fn anchored(path: &str, bytes: &[u8], args: &Value) -> Result<Value> {
@@ -448,6 +517,28 @@ pub fn apply(bytes: &[u8], expected: &str, operations: &[Value]) -> Result<Vec<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hashline_diff_uses_read_anchors_from_both_revisions() {
+        let before = b"keep\r\nremove\r\ntail\r\n".to_vec();
+        let after = "keep\r\nเพิ่ม\r\nhello\r\ntail\r\n".as_bytes().to_vec();
+        let expected_before = anchored("a.txt", &before, &json!({})).unwrap();
+        let expected_after = anchored("a.txt", &after, &json!({})).unwrap();
+        let diff = hashline_diff(&[Change {
+            path: "a.txt".into(),
+            before: Some(before),
+            after: Some(after),
+        }]);
+        assert_eq!(
+            diff,
+            format!(
+                "File: a.txt (Edited)\n- {}\n+ {}\n+ {}\n",
+                expected_before["lines"][1].as_str().unwrap(),
+                expected_after["lines"][1].as_str().unwrap(),
+                expected_after["lines"][2].as_str().unwrap(),
+            )
+        );
+    }
 
     fn edit(source: &str, operations: Vec<Value>) -> Result<Vec<u8>> {
         apply(source.as_bytes(), &revision(source.as_bytes()), &operations)

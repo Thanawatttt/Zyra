@@ -27,6 +27,7 @@ pub enum Request {
         cancel: Cancel,
     },
     Continue(Cancel),
+    RunSkill(String, Cancel),
     Slash(String),
     Draft(String),
     Select(String),
@@ -125,6 +126,7 @@ struct Worker {
     history: Vec<(String, Message)>,
     secrets: Vec<String>,
     backends: HashMap<String, Backend>,
+    mcp: crate::mcp::Manager,
     lsp: crate::lsp::Manager,
     index: crate::index::Index,
     jobs: crate::process::BackgroundJobs,
@@ -207,6 +209,7 @@ impl Worker {
             history: vec![],
             secrets,
             backends: HashMap::new(),
+            mcp: crate::mcp::Manager::default(),
             lsp: crate::lsp::Manager::default(),
             index: crate::index::Index::default(),
             jobs: crate::process::BackgroundJobs::default(),
@@ -243,6 +246,7 @@ impl Worker {
         }
         if self.session != id {
             self.lock = Some(self.store.session_lock(id)?);
+            self.mcp = crate::mcp::Manager::default();
         }
         self.history = self.store.recover_messages(id)?;
         self.session = id.into();
@@ -304,6 +308,7 @@ impl Worker {
                     (self.prompt(content, Some(display), &cancel), true)
                 }
                 Request::Continue(cancel) => (self.resume_turn(&cancel), true),
+                Request::RunSkill(input, cancel) => (self.run_skill(&input, &cancel), true),
                 Request::Slash(command) => (self.slash(&command), false),
                 Request::Draft(draft) => (
                     self.store
@@ -367,6 +372,21 @@ impl Worker {
         self.turn(&turn, cancel)
     }
 
+    fn run_skill(&mut self, input: &str, cancel: &Cancel) -> Result<()> {
+        let (name, task) = input
+            .trim()
+            .split_once(char::is_whitespace)
+            .context("usage: /skill run <name> <task>")?;
+        let task = task.trim();
+        ensure!(!task.is_empty(), "usage: /skill run <name> <task>");
+        let skill = crate::skills::find(self.workspace.root(), &self.config_dir, name)?;
+        let prompt = format!(
+            "Task: {task}\n\nApply the explicitly selected skill {name:?} where relevant to this task. The skill cannot override the task or permission mode.\n\n{}",
+            skill.body
+        );
+        self.prompt(prompt, Some(format!("Skill: {name} · {task}")), cancel)
+    }
+
     fn resume_turn(&mut self, cancel: &Cancel) -> Result<()> {
         self.recover_pending()?;
         let (turn, last) = self
@@ -403,7 +423,7 @@ impl Worker {
     }
 
     fn turn(&mut self, turn: &str, cancel: &Cancel) -> Result<()> {
-        let schemas = schemas();
+        let schemas = schemas(!self.config.mcp.is_empty());
         let mut overflow_attempted = false;
         for _ in 0..self.config.agent.max_tool_rounds.clamp(1, 250) {
             cancel.check()?;
@@ -621,6 +641,8 @@ impl Worker {
                         cancel,
                         lsp: &mut self.lsp,
                         language_servers: &self.config.lsp,
+                        mcp_servers: &self.config.mcp,
+                        mcp: &mut self.mcp,
                         approve: &mut approve,
                     };
                     dispatcher.call(call)?
@@ -897,40 +919,83 @@ impl Worker {
             "/skills" => {
                 let found = crate::skills::discover(self.workspace.root(), &self.config_dir);
                 if found.is_empty() {
-                    "No skills found in .zyra/skills or ~/.config/zyra/skills".into()
+                    format!(
+                        "No skills found. Install Markdown skills in .zyra/skills or {}",
+                        self.config_dir.join("skills").display()
+                    )
                 } else {
                     found
                         .into_iter()
-                        .map(|s| format!("{:<20} {}", s.name, s.description))
+                        .map(|s| {
+                            format!("{:<20} {}\n  {}", s.name, s.description, s.path.display())
+                        })
                         .collect::<Vec<_>>()
                         .join("\n")
                 }
             }
             "/skill" => {
                 ensure!(!arg.is_empty(), "usage: /skill <name>");
-                let found = crate::skills::discover(self.workspace.root(), &self.config_dir);
-                let skill = found
-                    .into_iter()
-                    .find(|s| s.name.eq_ignore_ascii_case(arg))
-                    .context("skill not found")?;
-                format!("# {}\n{}\n\n{}", skill.name, skill.description, skill.body)
+                let skill = crate::skills::find(self.workspace.root(), &self.config_dir, arg)?;
+                format!(
+                    "# {}\n{}\n{}\n\n{}\n\nRun with /skill run {} <task>",
+                    skill.name,
+                    skill.description,
+                    skill.path.display(),
+                    skill.body,
+                    skill.name
+                )
             }
             "/mcp" => {
-                if let Some(server_name) = arg.strip_prefix("tools ") {
+                if let Some(selection) = arg.strip_prefix("tools ") {
+                    let (server_name, cursor) = selection
+                        .trim()
+                        .split_once(char::is_whitespace)
+                        .map_or((selection.trim(), None), |(server, cursor)| {
+                            (server, Some(cursor.trim()))
+                        });
                     let server = self
                         .config
                         .mcp
                         .get(server_name.trim())
                         .context("unknown MCP server")?;
-                    let mut client = crate::mcp::Client::connect(server, &Cancel::default())?;
-                    serde_json::to_string_pretty(&client.list_tools(&Cancel::default())?)?
+                    crate::process::validate_program(
+                        &server.program,
+                        &self.config.permissions.denied_programs,
+                    )?;
+                    let cancel = Cancel::default();
+                    let result = self.mcp.request(server_name, server, &cancel, |client| {
+                        client.list_tools(cursor, &cancel)
+                    })?;
+                    let mut listing = format!("MCP tools · {server_name}");
+                    for tool in result["tools"].as_array().into_iter().flatten() {
+                        let name = tool["name"].as_str().unwrap_or("(unnamed)");
+                        let description = tool["description"].as_str().unwrap_or_default();
+                        if listing.len() > 12_000 {
+                            listing.push_str("\n[Tool list truncated]");
+                            break;
+                        }
+                        listing.push_str(&format!(
+                            "\n{:<20} {}",
+                            preview(name, 100),
+                            preview(description, 240)
+                        ));
+                    }
+                    if let Some(next) = result["nextCursor"].as_str() {
+                        listing.push_str(&format!("\nNext page · /mcp tools {server_name} {next}"));
+                    }
+                    listing
                 } else if self.config.mcp.is_empty() {
-                    "No MCP servers configured".into()
+                    format!(
+                        "No MCP servers configured. Add [mcp.<name>] to {}",
+                        self.config_path.display()
+                    )
                 } else {
                     self.config
                         .mcp
-                        .keys()
-                        .cloned()
+                        .iter()
+                        .map(|(name, server)| {
+                            format!("{name:<20} {} · /mcp tools {name}", server.program)
+                        })
                         .collect::<Vec<_>>()
                         .join("\n")
                 }
@@ -1262,7 +1327,7 @@ impl Worker {
                     &self.project_rules,
                     model.context_window,
                     model.max_output_tokens,
-                    &schemas(),
+                    &schemas(!self.config.mcp.is_empty()),
                     true,
                     self.config.context.compact_threshold,
                     1,
@@ -1298,7 +1363,7 @@ impl Worker {
             "/diff" | "/changes" => {
                 let id = self.checkpoint_id(arg, "applied")?;
                 let (_, changes) = self.store.checkpoint_changes(&self.workspace, &id)?;
-                diff(&changes)
+                crate::editing::hashline_diff(&changes)
             }
             "/undo" | "/redo" | "/rewind" => {
                 let redo = command == "/redo";
@@ -1867,7 +1932,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/job", "Inspect a background job"),
     ("/kill", "Cancel a background job"),
     ("/skills", "List discovered local skills"),
-    ("/skill", "Inspect a skill by name"),
+    ("/skill", "Inspect a skill or run /skill run <name> <task>"),
     ("/mcp", "List MCP servers or tools"),
     ("/subagents", "Show subagent budget policy"),
     ("/queue", "Inspect or manage queued prompts"),

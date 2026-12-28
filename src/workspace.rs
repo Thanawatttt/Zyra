@@ -176,13 +176,13 @@ impl Workspace {
     pub fn apply_meta(&self, name: &str, meta: FileMeta) -> Result<()> {
         let path = self.resolve(name, false)?;
         let mut perms = fs::symlink_metadata(&path)?.permissions();
+        if let Some(readonly) = meta.readonly {
+            perms.set_readonly(readonly);
+        }
         #[cfg(unix)]
         if let Some(mode) = meta.mode {
             use std::os::unix::fs::PermissionsExt;
             perms.set_mode(mode);
-        }
-        if let Some(readonly) = meta.readonly {
-            perms.set_readonly(readonly);
         }
         fs::set_permissions(&path, perms)?;
         Ok(())

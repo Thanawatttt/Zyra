@@ -1,115 +1,44 @@
-﻿# Zyra
+<div align="center">
 
-[![Rust](https://img.shields.io/badge/rust-%3E%3D1.88-orange?style=flat)](https://www.rust-lang.org)
-[![Version](https://img.shields.io/badge/version-v0.1.0-007ec6?style=flat)](https://github.com/Thanawatttt/Zyra)
-[![Build](https://img.shields.io/github/actions/workflow/status/Thanawatttt/Zyra/ci.yml?branch=main&label=build&style=flat)](https://github.com/Thanawatttt/Zyra/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-MIT-4c1?style=flat)](LICENSE)
+# Zyra
 
-Zyra is a fast, MIT-licensed native terminal coding agent written in Rust. It connects to your own LLM endpoint, searches and edits workspaces natively with revision-checked transactions, and keeps sessions, pastes, and checkpoints in local SQLite.
+**A native terminal coding agent for your workspace and your LLM endpoint.**
 
-## Features
+[![Windows releases](https://img.shields.io/github/v/release/Thanawatttt/Zyra?label=Windows%20release&color=2563eb)](https://github.com/Thanawatttt/Zyra/releases)
+[![CI](https://github.com/Thanawatttt/Zyra/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Thanawatttt/Zyra/actions/workflows/ci.yml)
+[![Rust 1.88+](https://img.shields.io/badge/Rust-1.88%2B-orange)](https://www.rust-lang.org/)
+[![MIT license](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
-- **Native TUI & Worker Architecture** — Blue-accented Ratatui/Crossterm terminal UI with a dedicated background worker owning network, SQLite, LSP, and filesystem operations.
-- **Smart Paste & Collapsed Paste** — Bracketed paste + Windows ConPTY/non-bracketed burst detection with fragmented chunk coalescing (SSH, tmux, Termux, mobile). Collapses multiline or large pastes into interactive inline pills (`[Pasted text #1 +128 lines]`, compact `[#1 +128L]` on narrow terminals), supports virtualized previews with line numbers, lazy syntax highlighting, inline editing, OSC 52 copy, disk spilling for multi-MB pastes, and exact expansion on model submission.
-- **Interactive Pickers & Animated Activity** — `/model` (model + thinking level), `/thinking`, `/mode`, and `/resume` (pin, archive, fork, delete, search) TUI modals, animated `Working…` spinner bar with elapsed timer, inline tool cards (`● edit` / `└ Checkpoint …`), inline Markdown (`code`, **bold**), and an integrated task pane (`Ctrl+T`).
-- **Color-Coded Permission Modes** — Distinct composer border and status badge color for every mode (`Shift+Tab` to cycle or `/mode`):
-  - **Plan** (`orange`) — Read-only exploration; blocks edits and commands.
-  - **Ask** (`grey`) — Prompts approval before edits and commands.
-  - **Edit / accept-edits** (`green`) — Accepts ordinary edits; prompts for commands.
-  - **Auto** (`blue`) — Accepts edits and explicitly allowlisted programs.
-  - **YOLO** (`red`, `--yolo` or `/yolo`) — Auto-approves edits and commands without prompts (still enforces workspace path protections, symlink/hard-link guards, denied programs, full-revision checks, and checkpoint journaling).
-- **Providers & Recovery** — `openai-compatible`, `openai-responses`, and `anthropic` adapters with streaming validation, retries, cancellation, fallback models, and a durable tool-call side-effect ledger.
-- **Workspace Tools** — Parallel native search, Hashline edits, unified patches (`apply_patch`), safe anchor relocation, Tree-sitter AST reads/replacements (11 extensions), persistent LSP clients (`rust-analyzer` cross-file rename verified), incremental repository index (`/index`, `/deps`), native shell-free pipelines (`stages`), background jobs (`/bg`, `/jobs`, `/job`, `/kill`), plain + JSON compiler diagnostics, OS-enforced process limits (`[process_policy]`), hooks (`[hooks]`), reusable markdown skills (`/skills`), budgeted subagent guard (`/subagents`), stdio MCP client (`/mcp`), and stdio ACP server (`--acp`).
+[Download](#download-for-windows) · [Configure](#connect-a-model) · [Skills](#install-and-run-a-skill) · [MCP](#connect-an-mcp-server) · [Build from source](#build-from-source)
 
-## How to Build & Install
+</div>
 
-### Prerequisites
+Zyra is written in Rust and uses a Ratatui/Crossterm interface with a background worker for network and workspace operations. It searches and edits files with revision checks and keeps sessions, pastes, and checkpoints in local SQLite.
 
-- **Rust** (`>= 1.88`, Rust 2024 edition) via [rustup](https://rustup.rs)
-- **Windows**: Visual Studio C++ Build Tools (MSVC toolchain)
-- **Linux / Rocky Linux / macOS**: C compiler (`gcc` / `clang`) — bundled SQLite and Tree-sitter grammars compile with Cargo
+## Download for Windows
 
-### 1. Build from source (Windows)
+1. Open [GitHub Releases](https://github.com/Thanawatttt/Zyra/releases) and download the **Windows x64** ZIP, named `zyra-<version>-windows-x86_64.zip`.
+2. Extract the ZIP and open PowerShell in the extracted folder.
+3. Run `--doctor` to find your configuration file, [connect a model](#connect-a-model), then launch Zyra with your project folder.
 
 ```powershell
-git clone https://github.com/Thanawatttt/Zyra.git
-cd Zyra
-cargo build --release --locked
-.\target\release\zyra.exe --doctor
-.\target\release\zyra.exe --workspace C:\path\to\project
+.\zyra.exe --doctor
+.\zyra.exe --workspace C:\path\to\project
 ```
 
-Optional per-user install to `%USERPROFILE%\.local\bin`:
+To verify your download, run `Get-FileHash -Algorithm SHA256` on the ZIP and compare its hash with the entry in `SHA256SUMS.txt` from the same release.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
-# Uninstall (preserves local sessions and config):
-powershell -ExecutionPolicy Bypass -File .\scripts\uninstall.ps1
-```
+## Connect a model
 
-Add `$HOME\.local\bin` to your `PATH` to run `zyra` from anywhere.
-
-### 2. Build & install on Linux / Rocky Linux / macOS
-
-```sh
-git clone https://github.com/Thanawatttt/Zyra.git
-cd Zyra
-sh scripts/install.sh
-export PATH="$HOME/.local/bin:$PATH"
-zyra --doctor
-zyra --workspace /path/to/project
-```
-
-On Rocky Linux, install `gcc` first (`sudo dnf install -y gcc`). You can also pass a prebuilt binary:
-
-```sh
-sh scripts/install.sh ./zyra
-```
-
-Set `PREFIX=/custom/dir` to install elsewhere. To uninstall (preserving local data):
-
-```sh
-sh scripts/uninstall.sh
-```
-
-### 3. Cross-compile static Linux musl binaries (from Windows with Zig)
-
-Requires `zig` on `PATH` and Rust's `rust-lld`:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\build-musl.ps1
-```
-
-Produces:
-- `target\x86_64-unknown-linux-musl\release\zyra`
-- `target\aarch64-unknown-linux-musl\release\zyra`
-
-Or on Linux:
-
-```sh
-rustup target add x86_64-unknown-linux-musl
-cargo build --release --locked --target x86_64-unknown-linux-musl
-```
-
-### 4. Package release archives & SHA-256 checksums
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1
-```
-
-Outputs Windows `.zip`, Linux musl `.tar.gz` archives, and `target\dist\SHA256SUMS.txt`.
-
-## Configuration
-
-Copy [config.example.toml](config.example.toml) to the path printed by `zyra --doctor` (defaults to `~/.config/zyra/config.toml`; honors `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`).
+Copy [config.example.toml](config.example.toml) to the configuration path shown by `zyra --doctor`. For a remote endpoint, use a profile like the one below and set `MY_PROVIDER_API_KEY` in your environment before launching Zyra.
 
 ```toml
 [agent]
 default_model = "my-model"
-permission_mode = "ask" # plan | ask | accept-edits | auto | yolo
+permission_mode = "ask"
 
 [providers.remote]
-type = "openai-compatible" # openai-compatible | openai-responses | anthropic
+type = "openai-compatible"
 base_url = "https://your-provider.example/v1"
 api_key_env = "MY_PROVIDER_API_KEY"
 
@@ -119,66 +48,195 @@ id = "provider-model-id"
 context_window = 65536
 max_output_tokens = 8192
 stream = true
-
-[tui.paste]
-enabled = true
-auto_collapse = true
-min_lines = 5
-min_characters = 500
-show_line_count = true
-show_size = false
-show_tokens = false
-syntax_highlighting = true
-persist_history = true
-disk_spill_threshold_mb = 2
 ```
 
-Set `MY_PROVIDER_API_KEY` in your environment before launching Zyra (never commit secrets into `config.toml` or your repo).
+Zyra supports `openai-compatible`, `openai-responses`, and `anthropic` endpoints. Use `/config` to edit endpoint and model settings from the TUI, and `/models` to fetch the active endpoint's model list. See the [example configuration](config.example.toml) for local endpoints, retries, permissions, and paste settings.
 
-Optional sections in `config.toml`:
-- `[lsp.<ext>]` — Language server configuration (e.g. `rust-analyzer` for `rs`).
-- `[mcp.<name>]` — Stdio MCP server entries (`program`, `args`, `timeout_ms`).
-- `[hooks]` — `pre_edit`, `post_edit`, `pre_command` direct executable hooks.
-- `[process_policy]` — `max_memory_mb` and `max_cpu_seconds` limits (Windows Job Objects / Unix `setrlimit`).
-- `[bindings]` — Custom `Ctrl+<key>` bindings (`palette`, `details`, `tasks`, `search`, `quit`).
+## Use Zyra
 
-## Usage & Shortcuts
+| Feature | What you can do |
+| --- | --- |
+| **Workspace tools** | Search files in parallel, apply Hashline edits or unified patches, inspect syntax with Tree-sitter, and use persistent LSP clients for operations such as cross-file renames. |
+| **Sessions and checkpoints** | Resume, fork, pin, archive, or export sessions. Inspect changes with `/diff` and restore an earlier workspace state with `/rewind`. |
+| **Smart Paste** | Collapse large pastes into inline previews. Expand, edit, or copy them, including pastes received through Windows ConPTY, SSH, and tmux. |
+| **Model and task controls** | Switch models and reasoning levels, track activity and tool results, and keep a task pane open while working. |
+| **Integrations** | Run reusable Markdown skills, call tools on configured stdio MCP servers, or run Zyra as a stdio ACP server. |
 
-### CLI flags
+### Permission modes
 
-- `zyra --workspace <DIR>` — Open a workspace (defaults to `.`)
-- `zyra --model <PROFILE>` — Override the default model profile
-- `zyra --yolo` — Start in YOLO mode (auto-approve edits & commands)
-- `zyra --prompt "<TEXT>"` / `-p` — Run headless (`--approve` to approve requested actions)
-- `zyra resume --session-id <ID>` or `zyra --resume [ID|last]` / `-c` — Resume a previous session
-- `zyra --acp` — Run as a newline-delimited JSON-RPC 2.0 ACP server on stdio
-- `zyra --doctor` — Print config/data paths and validate `config.toml`
+Press `Shift+Tab` to cycle modes or open `/mode` to choose one.
 
-### Keybindings
+| Mode | Edits and commands |
+| --- | --- |
+| **Plan** | Read-only exploration. |
+| **Ask** | Prompts for edits and commands. |
+| **Edit** (`accept-edits`) | Accepts ordinary edits and prompts for commands. |
+| **Auto** | Accepts edits and explicitly allowlisted programs. |
+| **YOLO** | Auto-approves edits and commands. Workspace path protections, denied programs, revision checks, and checkpoint journaling still apply. |
 
-- `Enter` submit (or open preview when focused on a paste pill) · `Shift+Enter` / `Ctrl+J` newline
-- `Ctrl+P` command palette · `Shift+Tab` cycle permission mode · `Ctrl+O` expand/collapse tool details (or focused paste)
-- `Ctrl+T` toggle task pane · `Ctrl+R` search session history · `Ctrl+Z` / `Ctrl+Y` undo / redo in composer
-- `PageUp` / `PageDown` scroll conversation · `Esc` close modal / interrupt active turn · `Ctrl+C` clear input (on empty: interrupt / twice to exit) · `Ctrl+D` exit on empty prompt
+### Keyboard shortcuts
 
-### Slash commands
+| Shortcut | Action |
+| --- | --- |
+| `Enter` · `Shift+Enter` or `Ctrl+J` | Submit or insert a newline. On a focused paste, `Enter` opens the preview. |
+| `Ctrl+P` · `Ctrl+O` | Open the command palette or toggle tool and paste details. |
+| `Ctrl+T` · `Ctrl+R` | Toggle the session pane with tasks, token usage, and the latest edited file, or search session history. |
+| `Ctrl+Z` · `Ctrl+Y` | Undo or redo in the composer. |
+| `PageUp` · `PageDown` | Scroll the conversation. |
+| `Esc` | Close a modal or interrupt the active turn. |
+| `Ctrl+C` · `Ctrl+D` | Clear input with `Ctrl+C`. On an empty prompt, press it to interrupt and again to exit, or use `Ctrl+D` to exit. |
 
-- **Model & mode**: `/model`, `/models` (fetches live `/models` from active endpoint; press `f` inside picker to refresh), `/config` (edit endpoint URL, provider type, API key, model ID, per-model `context_window` and `max_output_tokens`; also `/config context <n>` and `/config max-output <n>`), `/thinking`, `/reasoning`, `/mode`, `/plan`, `/build`, `/yolo`, `/providers`
-- **Sessions & tasks**: `/resume`, `/sessions [--all|--archived]`, `/history search <q>`, `/new`, `/rename`, `/pin`, `/unpin`, `/archive`, `/unarchive`, `/fork`, `/delete-session <id>`, `/tasks [list|add|done|clear|pane]`, `/export [md|json]`
-- **Smart Paste**: `/paste`, `/paste list`, `/paste preview <id>`, `/paste edit <id>`, `/paste expand`, `/paste collapse`, `/paste clear`, `/paste settings`
-- **Workspace & tools**: `/files`, `/search`, `/symbols <path>`, `/lsp <op> <path> [line] [col]`, `/index [query]`, `/deps <path>`, `/bg <cmd>`, `/jobs`, `/job <id>`, `/kill <id>`, `/skills`, `/skill <name>`, `/mcp [tools <server>]`, `/subagents`, `/queue [clear|drop <n>]`
-- **Checkpoints & context**: `/checkpoints`, `/diff [id]`, `/undo`, `/redo`, `/rewind <id>`, `/output [id]`, `/compact [preview]`, `/compression [on|off]`, `/usage`, `/status`, `/doctor`, `/help`
+<details>
+<summary><strong>CLI flags and slash commands</strong></summary>
 
-Set `NO_COLOR=1` to disable ANSI colors and `ZYRA_ASCII=1` for plain ASCII borders and glyphs.
+| CLI flag or command | Purpose |
+| --- | --- |
+| `zyra --workspace <DIR>` | Open a project folder. Defaults to the current directory. |
+| `zyra --model <PROFILE>` | Select a configured model profile. |
+| `zyra --yolo` | Start in YOLO mode. |
+| `zyra -p "<TEXT>"` | Run headless. Use `--approve` to approve requested actions. |
+| `zyra --resume [ID\|last]` or `zyra -c` | Resume a session. Also available as `zyra resume --session-id <ID>`. |
+| `zyra --acp` | Run the stdio ACP server. |
+| `zyra --doctor` | Show configuration, data, and cache paths and validate existing config. |
 
-## Verification
+| In the TUI | Commands |
+| --- | --- |
+| Models and modes | `/model`, `/models`, `/config`, `/thinking`, `/reasoning`, `/mode`, `/plan`, `/build`, `/yolo`, `/providers` |
+| Sessions and tasks | `/resume`, `/sessions`, `/history search <q>`, `/new`, `/rename`, `/pin`, `/unpin`, `/archive`, `/unarchive`, `/fork`, `/delete-session <id>`, `/tasks`, `/export` |
+| Paste | `/paste`, `/paste list`, `/paste preview <id>`, `/paste edit <id>`, `/paste expand`, `/paste collapse`, `/paste clear`, `/paste settings` |
+| Workspace and jobs | `/files`, `/search`, `/symbols <path>`, `/lsp`, `/index`, `/deps <path>`, `/bg <cmd>`, `/jobs`, `/job <id>`, `/kill <id>`, `/skills`, `/skill <name>`, `/skill run <name> <task>`, `/mcp`, `/mcp tools <server>`, `/subagents`, `/queue` |
+| Checkpoints and context | `/checkpoints`, `/diff [id]`, `/undo`, `/redo`, `/rewind <id>`, `/output [id]`, `/compact`, `/compression`, `/usage`, `/status`, `/doctor`, `/help` |
+
+Set `NO_COLOR=1` to disable ANSI colors or `ZYRA_ASCII=1` for ASCII borders and glyphs.
+
+</details>
+
+### Review file edits
+
+Zyra shows the file path and a colored Hashline diff in the conversation as soon as an edit lands. A row has the change sign, the line number, its short hash, and the source text.
+
+```diff
+File: src/lib.rs (Edited)
+- 12:9f21 | let timeout = 15;
++ 12:4c83 | let timeout = 30;
+```
+
+Removed rows use the original file's anchors and added rows use the updated file's anchors. Press `Ctrl+O` to expand the edit card or use `/diff <checkpoint-id>` to reopen the diff. Large changes show a bounded preview. The *Ask* approval dialog also shows proposed edits in Hashline format.
+
+## Install and run a skill
+
+A skill is a Markdown file containing a reusable workflow. To install it for a project, create `.zyra/skills/<name>/SKILL.md` in that workspace. To share it across projects, put it in the `skills/<name>/SKILL.md` folder next to the configuration file shown by `zyra --doctor`. You can also install a standalone `<name>.md` in either skills folder. When names match, the workspace copy takes priority.
+
+For example, save this as `.zyra/skills/review/SKILL.md`:
+
+```markdown
+---
+name: review
+description: Review changes for correctness and missing tests.
+---
+Read the changed files and their tests. Report concrete findings with file paths
+and line numbers. Summarize verification gaps.
+```
+
+- `/skills` lists installed skills and their paths.
+- `/skill review` previews the instructions.
+- `/skill run review Check the latest changes` sends the instructions and task to the model in the active session, using the current permission mode.
+
+## Connect an MCP server
+
+Zyra supports locally launched **stdio** MCP servers. Install the server using its own instructions, then add a named entry to your Zyra config and restart the app.
+
+For example, with Node.js and npm installed, install the reference Memory server from your home directory:
+
+```sh
+npm install --prefix ./zyra-mcp @modelcontextprotocol/server-memory
+```
+
+Point `args` at the installed entry point using its absolute path. On Windows, use a TOML literal string such as `'C:\Users\you\zyra-mcp\node_modules\@modelcontextprotocol\server-memory\dist\index.js'`.
+
+```toml
+[mcp.memory]
+program = "node"
+args = ["/home/you/zyra-mcp/node_modules/@modelcontextprotocol/server-memory/dist/index.js"]
+timeout_ms = 15000
+# env_vars = ["MEMORY_FILE_PATH"]
+```
+
+The executable must be on `PATH`. If the server needs additional environment variables, set their values before launching Zyra and list their names in `env_vars`.
+
+Run `/mcp` to list configured servers and `/mcp tools memory` to see the server's tools. Then ask Zyra to use the named server in a prompt. Zyra reuses the connection within the active session. Agent-initiated MCP calls follow the permission mode. *Plan* blocks them, *Ask* and *Edit* prompt, and *Auto* can call servers with allowlisted executables. MCP servers run with your local user's OS permissions.
+
+## Build from source
+
+Install [Rust 1.88 or newer](https://rustup.rs/). Bundled SQLite and Tree-sitter grammars also need a C compiler.
+
+```sh
+git clone https://github.com/Thanawatttt/Zyra.git
+cd Zyra
+```
+
+### Windows
+
+Install the Visual Studio C++ Build Tools for MSVC, then run:
+
+```powershell
+cargo build --release --locked
+.\target\release\zyra.exe --doctor
+```
+
+For a per-user install, run `powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1` and add `$HOME\.local\bin` to your `PATH`. The [uninstall script](scripts/uninstall.ps1) preserves configuration and session data.
+
+### Linux and macOS
+
+Install GCC or Clang. On Rocky Linux, use `sudo dnf install -y gcc`.
+
+```sh
+sh scripts/install.sh
+export PATH="$HOME/.local/bin:$PATH"
+zyra --doctor
+zyra --workspace /path/to/project
+```
+
+The installer accepts a prebuilt binary with `sh scripts/install.sh ./zyra` and honors `PREFIX` for a custom install location. Run `sh scripts/uninstall.sh` to remove the executable and keep local data.
+
+<details>
+<summary><strong>Linux musl builds and release packaging</strong></summary>
+
+On Linux, install the musl C toolchain (for example, `musl-tools` on Ubuntu), then build the x86-64 target.
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --locked --target x86_64-unknown-linux-musl
+```
+
+On Windows, with Zig on `PATH` and Rust's `rust-lld` available, build the x86-64 and ARM64 Linux musl targets.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build-musl.ps1
+```
+
+Run `powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1` to package the available Windows and Linux musl builds into `target/dist` and generate `SHA256SUMS.txt`.
+
+The [Release workflow](.github/workflows/release.yml) runs when a `v*` tag is pushed. It builds and smoke-tests the Windows x64 executable, then publishes the ZIP and checksum to the GitHub Release for that tag. The ZIP name uses the version from `Cargo.toml`.
+
+</details>
+
+## Development
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+```
+
+<details>
+<summary><strong>Language server checks and benchmarks</strong></summary>
+
+```sh
 cargo test --locked --test language_server -- --ignored --nocapture
 cargo test --release --locked --test benchmarks -- --ignored --nocapture
 ```
 
-[Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Verification log](PROGRESS.md)
+</details>
+
+[Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Verification log](PROGRESS.md) · [License](LICENSE)

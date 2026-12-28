@@ -26,12 +26,28 @@ pub fn discover(workspace_root: &Path, config_dir: &Path) -> Vec<Skill> {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("md") {
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let Ok(kind) = entry.file_type() else {
                 continue;
-            }
-            if let Ok(skill) = load_skill(&path)
+            };
+            let path = entry.path();
+            let (path, name) = if kind.is_dir() {
+                (
+                    path.join("SKILL.md"),
+                    path.file_name().and_then(|name| name.to_str()),
+                )
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "md") {
+                (
+                    path.clone(),
+                    path.file_stem().and_then(|name| name.to_str()),
+                )
+            } else {
+                continue;
+            };
+            if let Some(name) = name
+                && let Ok(skill) = load_skill(&path, name)
                 && seen.insert(skill.name.to_ascii_lowercase())
             {
                 skills.push(skill);
@@ -42,19 +58,14 @@ pub fn discover(workspace_root: &Path, config_dir: &Path) -> Vec<Skill> {
     skills
 }
 
-fn load_skill(path: &Path) -> Result<Skill> {
+fn load_skill(path: &Path, fallback_name: &str) -> Result<Skill> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(
         !meta.file_type().is_symlink() && meta.is_file() && meta.len() <= MAX_SKILL_BYTES,
         "invalid skill file"
     );
     let raw = fs::read_to_string(path)?;
-    let fallback_name = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .context("invalid skill filename")?
-        .to_owned();
-    let (mut name, mut description, body) = (fallback_name, String::new(), raw.as_str());
+    let (mut name, mut description, body) = (fallback_name.to_owned(), String::new(), raw.as_str());
     let body = if let Some(rest) = raw
         .strip_prefix("---\n")
         .or_else(|| raw.strip_prefix("---\r\n"))
@@ -84,6 +95,13 @@ fn load_skill(path: &Path) -> Result<Skill> {
     })
 }
 
+pub fn find(workspace_root: &Path, config_dir: &Path, name: &str) -> Result<Skill> {
+    discover(workspace_root, config_dir)
+        .into_iter()
+        .find(|skill| skill.name.eq_ignore_ascii_case(name))
+        .with_context(|| format!("skill not found: {name}. Use /skills to list installed skills"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,5 +122,25 @@ mod tests {
         assert_eq!(found[0].name, "code-review");
         assert_eq!(found[0].description, "Check invariants");
         assert_eq!(found[0].body, "Inspect tests first.");
+    }
+
+    #[test]
+    fn workspace_skill_directories_override_user_skills() {
+        let ws = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        let project_skill = ws.path().join(".zyra/skills/review/SKILL.md");
+        let user_skill = cfg.path().join("skills/review.md");
+        for (path, body) in [
+            (&project_skill, "Workspace review."),
+            (&user_skill, "User review."),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        let found = discover(ws.path(), cfg.path());
+        assert_eq!(found.len(), 1);
+        let review = find(ws.path(), cfg.path(), "REVIEW").unwrap();
+        assert_eq!(review.path, project_skill);
+        assert_eq!(review.body, "Workspace review.");
     }
 }

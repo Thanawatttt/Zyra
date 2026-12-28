@@ -2,17 +2,50 @@ use crate::{config::McpServer, process::executable, wire::Cancel};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     io::{BufRead, BufReader, Write},
-    process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     time::{Duration, Instant},
 };
 
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 
+#[derive(Default)]
+pub struct Manager {
+    clients: HashMap<String, Client>,
+}
+
+impl Manager {
+    pub fn request(
+        &mut self,
+        alias: &str,
+        config: &McpServer,
+        cancel: &Cancel,
+        action: impl FnOnce(&mut Client) -> Result<Value>,
+    ) -> Result<Value> {
+        cancel.check()?;
+        let result = match self.clients.entry(alias.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if entry.get_mut().child.try_wait()?.is_some() {
+                    entry.insert(Client::connect(config, cancel)?);
+                }
+                action(entry.get_mut())
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                action(entry.insert(Client::connect(config, cancel)?))
+            }
+        };
+        if result.is_err() {
+            self.clients.remove(alias);
+        }
+        result
+    }
+}
+
 pub struct Client {
     child: Child,
-    input: ChildStdin,
+    input: SyncSender<String>,
     output: Receiver<Value>,
     next_id: u64,
     deadline: Duration,
@@ -66,9 +99,30 @@ impl Client {
                 command.env(key, value);
             }
         }
+        for key in &config.env_vars {
+            ensure!(
+                crate::config::valid_env_name(key),
+                "invalid MCP environment variable name"
+            );
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        cancel.check()?;
         let mut child = command.spawn().context("start MCP server")?;
-        let input = child.stdin.take().context("MCP stdin unavailable")?;
+        let mut stdin = child.stdin.take().context("MCP stdin unavailable")?;
         let stdout = child.stdout.take().context("MCP stdout unavailable")?;
+        let (input, pending) = mpsc::sync_channel::<String>(2);
+        std::thread::spawn(move || {
+            while let Ok(encoded) = pending.recv() {
+                if writeln!(stdin, "{encoded}")
+                    .and_then(|()| stdin.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let (send, output) = mpsc::sync_channel(32);
         std::thread::spawn(move || {
             let _ = read_lines(stdout, send);
@@ -96,9 +150,9 @@ impl Client {
     fn send(&mut self, value: &Value) -> Result<()> {
         let encoded = value.to_string();
         ensure!(encoded.len() <= MAX_MESSAGE, "MCP request exceeds limit");
-        writeln!(self.input, "{encoded}")?;
-        self.input.flush()?;
-        Ok(())
+        self.input
+            .try_send(encoded)
+            .context("MCP input unavailable")
     }
 
     fn notify(&mut self, method: &str, params: Value) -> Result<()> {
@@ -125,8 +179,11 @@ impl Client {
         bail!("MCP server timed out")
     }
 
-    pub fn list_tools(&mut self, cancel: &Cancel) -> Result<Value> {
-        self.call("tools/list", json!({}), cancel)
+    pub fn list_tools(&mut self, cursor: Option<&str>, cancel: &Cancel) -> Result<Value> {
+        let params = cursor.map_or_else(|| json!({}), |cursor| json!({"cursor": cursor}));
+        let result = self.call("tools/list", params, cancel)?;
+        ensure!(result["tools"].is_array(), "invalid MCP tool list");
+        Ok(result)
     }
 
     pub fn call_tool(&mut self, name: &str, arguments: Value, cancel: &Cancel) -> Result<Value> {

@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'scripts/package-release.ps1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: Build Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build and smoke-test Zyra
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & ./target/x86_64-pc-windows-msvc/release/zyra.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package the ZIP and checksum
+        shell: pwsh
+        run: |
+          # The local packaging script expects the native Windows build here.
+          New-Item -ItemType Directory -Force -Path target/release | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/zyra.exe target/release/
+          ./scripts/package-release.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zyra-windows-x86_64
+          path: target/dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    if: github.event_name == 'push'
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zyra-windows-x86_64
+          path: dist
+      - name: Publish Windows assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          shopt -s nullglob
+          archives=(dist/zyra-*-windows-x86_64.zip)
+          if [[ ${#archives[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly one Windows ZIP"
+            exit 1
+          fi
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+
+          if gh release view -- "$TAG" >/dev/null 2>&1; then
+            gh release upload --clobber -- "$TAG" "${archives[0]}" dist/SHA256SUMS.txt
+          else
+            gh release create --verify-tag --generate-notes -- "$TAG" "${archives[0]}" dist/SHA256SUMS.txt
+          fi
+        shell: bash

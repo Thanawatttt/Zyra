@@ -48,6 +48,12 @@ protected_paths = []
 # language_id = "rust"
 # timeout_ms = 30000
 
+# [mcp.memory]
+# program = "node"
+# args = ["/absolute/path/to/server-memory/dist/index.js"]
+# timeout_ms = 15000
+# env_vars = ["MEMORY_FILE_PATH"]
+
 [tui.paste]
 enabled = true
 auto_collapse = true
