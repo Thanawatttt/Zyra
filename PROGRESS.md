@@ -347,3 +347,15 @@ On Windows ConPTY / non-bracketed terminals, multiline pastes can arrive as rapi
 - A local mock provider and stdio MCP server verified tool discovery, connection reuse, an approved tool call, and prevention of process launches in Plan mode and after an Ask denial.
 - Actionlint passed. A local release-script fixture exercised creation, upload to an existing release, and rejection of missing or corrupt assets.
 - The opt-in Rust Analyzer test and release-mode benchmarks were not run.
+
+## Mobile terminal polish, web search, and agent questions
+
+- Compact edit cards give the file path and operation the heading, keep signed Hashline rows visible, and show checkpoint commands when expanded. The footer chooses complete fields and shortcuts based on the terminal width.
+- Opt-in Brave web search returns source titles, URLs, and snippets. Interactive questions pause the tool call until the user submits or skips the answer in a dedicated input box that preserves the main draft.
+- The pseudo-terminal test supplies a mutable null pointer for the optional termios argument to match the macOS `openpty` signature.
+
+### Verification
+
+- Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and the standard test suite passed (71 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test).
+- Checked edit cards, question input, and footer layouts with Ratatui's test backend at mobile and desktop widths. A local HTTP fixture verified web query encoding, API-key header handling, and source filtering. A mock provider verified that answering a question resumes the same tool exchange. Live Brave searches were not run.
+- The earlier Windows x64 release workflow passed its executable smoke test and uploaded a ZIP and checksum during the pull request run. The publish job is exercised on version tags.

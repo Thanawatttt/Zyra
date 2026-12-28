@@ -54,6 +54,9 @@ protected_paths = []
 # timeout_ms = 15000
 # env_vars = ["MEMORY_FILE_PATH"]
 
+# [web_search]
+# api_key_env = "BRAVE_SEARCH_API_KEY"
+
 [tui.paste]
 enabled = true
 auto_collapse = true

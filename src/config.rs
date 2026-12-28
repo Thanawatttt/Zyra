@@ -52,6 +52,8 @@ pub struct Config {
     pub hooks: Hooks,
     pub lsp: BTreeMap<String, LanguageServer>,
     pub mcp: BTreeMap<String, McpServer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_search: Option<WebSearch>,
     pub bindings: BTreeMap<String, String>,
     pub tui: TuiConfig,
 }
@@ -127,6 +129,11 @@ pub struct McpServer {
     pub env_vars: Vec<String>,
     #[serde(default = "lsp_timeout")]
     pub timeout_ms: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WebSearch {
+    pub api_key_env: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -449,6 +456,11 @@ impl Config {
                     .iter()
                     .filter_map(|name| env::var(name).ok())
             }))
+            .chain(
+                self.web_search
+                    .as_ref()
+                    .and_then(|search| env::var(&search.api_key_env).ok()),
+            )
             .filter(|value| !value.is_empty())
             .collect()
     }
