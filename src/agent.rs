@@ -43,6 +43,8 @@ pub struct ConfigForm {
     pub has_key: bool,
     pub model_alias: String,
     pub model_id: String,
+    pub context_window: String,
+    pub max_output_tokens: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1132,7 +1134,7 @@ impl Worker {
                     "show" => {
                         let f = self.current_config_form();
                         format!(
-                            "Provider: {} ({})\nBase URL: {}\nAPI Key Env: {} ({})\nModel: {} ({})",
+                            "Provider: {} ({})\nBase URL: {}\nAPI Key Env: {} ({})\nModel: {} ({})\nContext window: {}\nMax output tokens: {}",
                             f.provider_name,
                             f.provider_type,
                             f.base_url,
@@ -1143,7 +1145,32 @@ impl Worker {
                             },
                             if f.has_key { "configured" } else { "not set" },
                             f.model_alias,
-                            f.model_id
+                            f.model_id,
+                            f.context_window,
+                            f.max_output_tokens
+                        )
+                    }
+                    "context" => {
+                        ensure!(!rest.is_empty(), "usage: /config context <tokens>");
+                        let _: usize = rest.trim().parse().context("context must be an integer")?;
+                        let mut form = self.current_config_form();
+                        form.context_window = rest.trim().to_owned();
+                        self.save_config(form)?;
+                        format!("Updated {} context_window to {}", self.model, rest.trim())
+                    }
+                    "max-output" | "output" => {
+                        ensure!(!rest.is_empty(), "usage: /config max-output <tokens>");
+                        let _: usize = rest
+                            .trim()
+                            .parse()
+                            .context("max-output must be an integer")?;
+                        let mut form = self.current_config_form();
+                        form.max_output_tokens = rest.trim().to_owned();
+                        self.save_config(form)?;
+                        format!(
+                            "Updated {} max_output_tokens to {}",
+                            self.model,
+                            rest.trim()
                         )
                     }
                     "url" => {
@@ -1170,7 +1197,9 @@ impl Worker {
                         self.save_config(form)?;
                         format!("Updated provider type to {rest}")
                     }
-                    _ => bail!("usage: /config [show|url <url>|model <id>|type <kind>]"),
+                    _ => bail!(
+                        "usage: /config [show|url <url>|model <id>|context <n>|max-output <n>|type <kind>]"
+                    ),
                 }
             }
             "/thinking" | "/reasoning" => {
@@ -1335,12 +1364,13 @@ impl Worker {
     }
 
     fn current_config_form(&self) -> ConfigForm {
-        let (provider_name, model_id) = self
-            .config
-            .models
-            .get(&self.model)
-            .map(|m| (m.provider.clone(), m.id.clone()))
-            .unwrap_or_else(|| ("default".into(), String::new()));
+        let model = self.config.models.get(&self.model);
+        let provider_name = model
+            .map(|m| m.provider.clone())
+            .unwrap_or_else(|| "default".into());
+        let model_id = model.map(|m| m.id.clone()).unwrap_or_default();
+        let context_window = model.map_or(32_768, |m| m.context_window).to_string();
+        let max_output_tokens = model.map_or(4_096, |m| m.max_output_tokens).to_string();
         let provider = self.config.providers.get(&provider_name);
         let provider_type = match provider.map(|p| p.kind) {
             Some(crate::config::ProviderKind::OpenaiResponses) => "openai-responses",
@@ -1362,6 +1392,8 @@ impl Worker {
             has_key,
             model_alias: self.model.clone(),
             model_id,
+            context_window,
+            max_output_tokens,
         }
     }
 
@@ -1405,15 +1437,49 @@ impl Worker {
         provider_entry.kind = kind;
         provider_entry.base_url = base_url;
         provider_entry.api_key_env = (!env_name.is_empty()).then_some(env_name);
-        if let Some(model) = self.config.models.get_mut(&form.model_alias)
-            && !form.model_id.trim().is_empty()
-        {
-            model.id = form.model_id.trim().to_owned();
+        if let Some(model) = self.config.models.get_mut(&form.model_alias) {
+            if !form.model_id.trim().is_empty() {
+                model.id = form.model_id.trim().to_owned();
+            }
+            let ctx = form
+                .context_window
+                .trim()
+                .parse::<usize>()
+                .context("context window must be a positive integer")?;
+            let max_out = form
+                .max_output_tokens
+                .trim()
+                .parse::<usize>()
+                .context("max output tokens must be a positive integer")?;
+            ensure!(ctx >= 512, "context window must be at least 512");
+            ensure!(
+                max_out >= 64 && max_out < ctx,
+                "max output tokens must be >= 64 and less than context window"
+            );
+            model.context_window = ctx;
+            model.max_output_tokens = max_out;
         }
         self.config.save(&self.config_path)?;
         self.backends.clear();
         self.secrets = self.config.secrets();
         self.fetched_models.clear();
+        if let Ok((_, model)) = self.config.profile(&self.model) {
+            self.send(Event::PasteSettings {
+                config: self.config.tui.paste.clone(),
+                context_window: model.context_window,
+                reserve_tokens: model.max_output_tokens,
+            });
+            self.send(Event::Context {
+                used: self
+                    .history
+                    .iter()
+                    .map(|(_, m)| message_tokens(m))
+                    .sum::<usize>(),
+                window: model.context_window,
+                reserve: model.max_output_tokens,
+                compacted: false,
+            });
+        }
         self.send(Event::Status("Configuration saved".into()));
         Ok(())
     }

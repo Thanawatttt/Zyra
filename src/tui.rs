@@ -835,7 +835,7 @@ impl State {
                     match key.code {
                         KeyCode::Esc => self.picker = None,
                         KeyCode::Up => *field = field.saturating_sub(1),
-                        KeyCode::Down | KeyCode::Tab => *field = (*field + 1) % 5,
+                        KeyCode::Down | KeyCode::Tab => *field = (*field + 1) % 7,
                         KeyCode::Left if *field == 0 => {
                             let idx = TYPES
                                 .iter()
@@ -864,16 +864,23 @@ impl State {
                                 2 => &mut form.api_key_env,
                                 3 => &mut form.api_key,
                                 4 => &mut form.model_id,
+                                5 => &mut form.context_window,
+                                6 => &mut form.max_output_tokens,
                                 _ => return true,
                             };
                             target.pop();
                         }
                         KeyCode::Char(c) if !ctrl => {
+                            if (*field == 5 || *field == 6) && !c.is_ascii_digit() {
+                                return true;
+                            }
                             let target = match *field {
                                 1 => &mut form.base_url,
                                 2 => &mut form.api_key_env,
                                 3 => &mut form.api_key,
                                 4 => &mut form.model_id,
+                                5 => &mut form.context_window,
+                                6 => &mut form.max_output_tokens,
                                 _ => return true,
                             };
                             target.push(c);
@@ -2431,7 +2438,7 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
                 modal(frame, popup, " Permission mode ", lines, theme);
             }
             PickerModal::Config { form, field } => {
-                let popup = center(area, 76, 15);
+                let popup = center(area, 76, 17);
                 let masked_key = if !form.api_key.is_empty() {
                     "•".repeat(form.api_key.chars().count().min(32))
                 } else if form.has_key {
@@ -2445,6 +2452,8 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
                     ("API Key Env", form.api_key_env.clone()),
                     ("API Key", masked_key),
                     ("Model ID", form.model_id.clone()),
+                    ("Context Win", form.context_window.clone()),
+                    ("Max Output", form.max_output_tokens.clone()),
                 ];
                 let mut lines = vec![
                     Line::styled(
@@ -2475,10 +2484,16 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
                 }
                 lines.push(Line::default());
                 lines.push(Line::styled(
-                    "  API keys are saved privately to credentials.env (never in config.toml).",
+                    "  API keys save privately to credentials.env (never in config.toml).",
                     Style::default().fg(theme.muted),
                 ));
-                modal(frame, popup, " Provider config ", lines, theme);
+                modal(
+                    frame,
+                    popup,
+                    &format!(" Config · {} ", form.model_alias),
+                    lines,
+                    theme,
+                );
             }
         }
     }

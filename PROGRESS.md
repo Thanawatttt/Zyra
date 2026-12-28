@@ -318,3 +318,18 @@ On Windows ConPTY / non-bracketed terminals, multiline pastes can arrive as rapi
 | `cargo test --locked` | Pass (63 unit tests, 2 `mock_agent` integration tests in 4.81 s) |
 | `cargo build --release --locked` | Pass (30.74 s) |
 
+## 2026-12-29 — Per-Model Context Window & Max Output in `/config`
+
+### Changes
+
+- `src/agent.rs`, `src/tui.rs`, `README.md`: added `context_window` and `max_output_tokens` fields to the `/config` modal (numeric-only input, validated `context_window >= 512`, `64 <= max_output_tokens < context_window`), added `/config context <n>` and `/config max-output <n>`, and emitted live `Event::PasteSettings` + `Event::Context` updates on save.
+
+### Verification Gates
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Pass |
+| `cargo clippy --locked --all-targets -- -D warnings` | Pass |
+| `cargo test --locked` | Pass (63 unit tests, 2 `mock_agent` integration tests in 6.10 s) |
+| `cargo build --release --locked` | Pass (47.31 s) |
+
