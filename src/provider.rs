@@ -141,6 +141,79 @@ impl Backend {
         })
     }
 
+    pub fn models_url(&self) -> anyhow::Result<Url> {
+        let mut url = Url::parse(&self.provider.base_url)
+            .map_err(|_| anyhow::anyhow!("invalid provider URL"))?;
+        anyhow::ensure!(
+            matches!(url.scheme(), "https" | "http")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "provider URL must be HTTP(S) without credentials, query or fragment"
+        );
+        let mut path = url.path().trim_end_matches('/').to_owned();
+        for suffix in ["/chat/completions", "/responses", "/messages", "/models"] {
+            if let Some(stripped) = path.strip_suffix(suffix) {
+                path = stripped.to_owned();
+                break;
+            }
+        }
+        path.push_str("/models");
+        url.set_path(&path);
+        Ok(url)
+    }
+
+    pub fn fetch_models(&self, cancel: &Cancel) -> Result<Vec<String>> {
+        let url = self
+            .models_url()
+            .map_err(|e| Failure::Permanent(e.to_string()))?;
+        let key = self
+            .provider
+            .key()
+            .map_err(|e| Failure::Permanent(e.to_string()))?;
+        let mut request = self.client.get(url);
+        if let Some(key) = key {
+            request = match self.provider.kind {
+                ProviderKind::Anthropic => request.header("x-api-key", key),
+                _ => request.bearer_auth(key),
+            };
+        }
+        if matches!(self.provider.kind, ProviderKind::Anthropic) {
+            request = request.header("anthropic-version", "2023-06-01");
+        }
+        for (name, value) in &self.provider.headers {
+            request = request.header(name, value);
+        }
+        let response =
+            wait(&self.runtime, cancel, async { request.send().await })?.map_err(|_| {
+                Failure::Temporary("failed to reach provider /models endpoint".into(), None)
+            })?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = Body {
+            response,
+            runtime: &self.runtime,
+            cancel,
+            chunk: Box::new(std::io::empty()),
+        };
+        if !status.is_success() {
+            return Err(http_error(status, &headers, body));
+        }
+        let mut raw = Vec::new();
+        body.take(2 * 1024 * 1024 + 1)
+            .read_to_end(&mut raw)
+            .map_err(|_| Failure::Temporary("provider /models body interrupted".into(), None))?;
+        if raw.len() > 2 * 1024 * 1024 {
+            return Err(Failure::Permanent(
+                "provider /models response too large".into(),
+            ));
+        }
+        let doc: Value = serde_json::from_slice(&raw)
+            .map_err(|_| Failure::Permanent("invalid JSON from /models endpoint".into()))?;
+        Ok(parse_models_response(&doc))
+    }
+
     pub fn request(
         &self,
         model: &Model,
@@ -395,6 +468,30 @@ fn is_event_stream(content_type: &str) -> bool {
         .split(';')
         .next()
         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+fn parse_models_response(doc: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    let arr = doc["data"]
+        .as_array()
+        .or_else(|| doc["models"].as_array())
+        .or_else(|| doc.as_array());
+    if let Some(items) = arr {
+        for item in items {
+            if let Some(id) = item
+                .as_str()
+                .or_else(|| item["id"].as_str())
+                .or_else(|| item["name"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 fn http_error(status: StatusCode, headers: &header::HeaderMap, body: impl Read) -> Failure {
@@ -860,5 +957,19 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn parses_openai_and_array_models_responses() {
+        let doc = json!({
+            "data": [
+                {"id": "z-model"},
+                {"id": "a-model"},
+                {"id": "a-model"}
+            ]
+        });
+        assert_eq!(parse_models_response(&doc), vec!["a-model", "z-model"]);
+        let flat = json!(["m2", "m1"]);
+        assert_eq!(parse_models_response(&flat), vec!["m1", "m2"]);
     }
 }

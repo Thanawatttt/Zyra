@@ -285,3 +285,36 @@ On Windows ConPTY / non-bracketed terminals, multiline pastes can arrive as rapi
 | `cargo test --locked` | Pass (60 unit tests, 2 `mock_agent` integration tests in 4.23 s) |
 | `cargo build --release --locked` | Pass (28.49 s) |
 
+## 2026-12-29 — Live `/models` Fetching and Interactive `/config` Modal
+
+### Changes
+
+- `src/provider.rs`: added `Backend::models_url`, `Backend::fetch_models` (GET `/models` with auth headers, timeouts, and 2 MiB cap), and `parse_models_response` supporting `data`, `models`, and plain array formats (with unit test).
+- `src/config.rs`: derived `Serialize` on config structs, added atomic `Config::save`, `valid_env_name`, `load_user_env`, and `save_user_env_key` storing API keys privately in sibling `credentials.env` (mode `0600` on Unix) so `config.toml` stays credential-free (with unit test).
+- `src/agent.rs`: loaded `credentials.env` on startup, added live `/models` fetching (plus `/model fetch`) auto-registering selected live models in-memory, added `ConfigForm`, `Request::SaveConfig`, `Event::ConfigModal`, and `/config [show|url|model|type]`.
+- `src/tui.rs`: added `PickerModal::Config` (`↑↓`/`Tab` fields, `←→` provider type, masked API key input, `Enter`/`Ctrl+S` save, `Esc` cancel) and `f` shortcut inside the model picker to fetch live models.
+
+### Verification Gates
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Pass |
+| `cargo clippy --locked --all-targets -- -D warnings` | Pass |
+| `cargo test --locked` | Pass (62 unit tests, 2 `mock_agent` integration tests in 5.47 s) |
+| `cargo build --release --locked` | Pass (33.57 s) |
+
+## 2026-12-29 — Auto Session Title Generation
+
+### Changes
+
+- `src/agent.rs`: added `generate_title` (strips filler phrases, markdown fences, and paste placeholders; trims cleanly on word/UTF-8 boundaries up to 48 Unicode characters; capitalizes first char; supports Thai/Unicode; falls back to `"New session"`), wired into first prompt naming and `/rename auto`, with unit test `generates_clean_session_titles`.
+
+### Verification Gates
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Pass |
+| `cargo clippy --locked --all-targets -- -D warnings` | Pass |
+| `cargo test --locked` | Pass (63 unit tests, 2 `mock_agent` integration tests in 4.81 s) |
+| `cargo build --release --locked` | Pass (30.74 s) |
+

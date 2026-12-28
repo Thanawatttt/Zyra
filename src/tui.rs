@@ -1,5 +1,5 @@
 use crate::{
-    agent::{COMMANDS, Event, ModelInfo, Request},
+    agent::{COMMANDS, ConfigForm, Event, ModelInfo, Request},
     config::PasteConfig,
     paste::{
         PasteAccumulator, PersistedPaste, Segment, SegmentedBuffer, format_count, format_size,
@@ -199,6 +199,10 @@ enum PickerModal {
     },
     Mode {
         selected: usize,
+    },
+    Config {
+        form: ConfigForm,
+        field: usize,
     },
 }
 
@@ -453,6 +457,10 @@ impl State {
                     thinking_idx,
                     selected,
                 });
+                self.palette = false;
+            }
+            Event::ConfigModal(form) => {
+                self.picker = Some(PickerModal::Config { form, field: 1 });
                 self.palette = false;
             }
             Event::Thinking(level) => self.thinking = level,
@@ -775,6 +783,10 @@ impl State {
                     KeyCode::Right | KeyCode::Tab => {
                         *thinking_idx = (*thinking_idx + 1) % THINKING_LEVELS.len();
                     }
+                    KeyCode::Char('f' | 'F') => {
+                        self.status = "Fetching models…".into();
+                        let _ = requests.send(Request::Slash("/models fetch".into()));
+                    }
                     KeyCode::Enter => {
                         let chosen_model = models.get(*selected).map(|m| m.alias.clone());
                         let chosen_thinking = THINKING_LEVELS[*thinking_idx].to_owned();
@@ -818,6 +830,57 @@ impl State {
                     }
                     _ => {}
                 },
+                PickerModal::Config { form, field } => {
+                    const TYPES: &[&str] = &["openai-compatible", "openai-responses", "anthropic"];
+                    match key.code {
+                        KeyCode::Esc => self.picker = None,
+                        KeyCode::Up => *field = field.saturating_sub(1),
+                        KeyCode::Down | KeyCode::Tab => *field = (*field + 1) % 5,
+                        KeyCode::Left if *field == 0 => {
+                            let idx = TYPES
+                                .iter()
+                                .position(|t| *t == form.provider_type)
+                                .unwrap_or(0);
+                            form.provider_type =
+                                TYPES[(idx + TYPES.len() - 1) % TYPES.len()].to_owned();
+                        }
+                        KeyCode::Right if *field == 0 => {
+                            let idx = TYPES
+                                .iter()
+                                .position(|t| *t == form.provider_type)
+                                .unwrap_or(0);
+                            form.provider_type = TYPES[(idx + 1) % TYPES.len()].to_owned();
+                        }
+                        KeyCode::Enter | KeyCode::Char('s')
+                            if key.code == KeyCode::Enter || ctrl =>
+                        {
+                            let saved = form.clone();
+                            self.picker = None;
+                            let _ = requests.send(Request::SaveConfig(saved));
+                        }
+                        KeyCode::Backspace => {
+                            let target = match *field {
+                                1 => &mut form.base_url,
+                                2 => &mut form.api_key_env,
+                                3 => &mut form.api_key,
+                                4 => &mut form.model_id,
+                                _ => return true,
+                            };
+                            target.pop();
+                        }
+                        KeyCode::Char(c) if !ctrl => {
+                            let target = match *field {
+                                1 => &mut form.base_url,
+                                2 => &mut form.api_key_env,
+                                3 => &mut form.api_key,
+                                4 => &mut form.model_id,
+                                _ => return true,
+                            };
+                            target.push(c);
+                        }
+                        _ => {}
+                    }
+                }
             }
             return true;
         }
@@ -2218,7 +2281,7 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
             } => {
                 let popup = center(area, 76, 18);
                 let mut lines = vec![Line::styled(
-                    "↑↓ model · ←→/Tab thinking · Enter apply · Esc close",
+                    "↑↓ model · ←→/Tab thinking · f fetch · Enter apply · Esc close",
                     Style::default().fg(theme.muted),
                 )];
                 let thinking_spans =
@@ -2366,6 +2429,56 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
                     ]));
                 }
                 modal(frame, popup, " Permission mode ", lines, theme);
+            }
+            PickerModal::Config { form, field } => {
+                let popup = center(area, 76, 15);
+                let masked_key = if !form.api_key.is_empty() {
+                    "•".repeat(form.api_key.chars().count().min(32))
+                } else if form.has_key {
+                    "(configured — leave blank to keep)".into()
+                } else {
+                    "(not set)".into()
+                };
+                let rows = [
+                    ("Type", form.provider_type.clone()),
+                    ("Base URL", form.base_url.clone()),
+                    ("API Key Env", form.api_key_env.clone()),
+                    ("API Key", masked_key),
+                    ("Model ID", form.model_id.clone()),
+                ];
+                let mut lines = vec![
+                    Line::styled(
+                        "↑↓/Tab field · ←→ type · Enter/Ctrl+S save · Esc cancel",
+                        Style::default().fg(theme.muted),
+                    ),
+                    Line::default(),
+                ];
+                for (i, (label, val)) in rows.iter().enumerate() {
+                    let active = i == *field;
+                    let arrow = if active { ">" } else { " " };
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("{arrow} {:<12} ", label),
+                            Style::default()
+                                .fg(if active { theme.purple } else { theme.muted })
+                                .add_modifier(if active {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                        ),
+                        Span::styled(
+                            format!("{val}{}", if active && i != 0 { "_" } else { "" }),
+                            Style::default().fg(if active { Color::White } else { Color::Reset }),
+                        ),
+                    ]));
+                }
+                lines.push(Line::default());
+                lines.push(Line::styled(
+                    "  API keys are saved privately to credentials.env (never in config.toml).",
+                    Style::default().fg(theme.muted),
+                ));
+                modal(frame, popup, " Provider config ", lines, theme);
             }
         }
     }

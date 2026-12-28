@@ -158,7 +158,7 @@ Optional sections in `config.toml`:
 
 ### Slash commands
 
-- **Model & mode**: `/model`, `/models`, `/thinking`, `/reasoning`, `/mode`, `/plan`, `/build`, `/yolo`, `/providers`
+- **Model & mode**: `/model`, `/models` (fetches live `/models` from active endpoint; press `f` inside picker to refresh), `/config` (edit endpoint URL, provider type, API key, model ID), `/thinking`, `/reasoning`, `/mode`, `/plan`, `/build`, `/yolo`, `/providers`
 - **Sessions & tasks**: `/resume`, `/sessions [--all|--archived]`, `/history search <q>`, `/new`, `/rename`, `/pin`, `/unpin`, `/archive`, `/unarchive`, `/fork`, `/delete-session <id>`, `/tasks [list|add|done|clear|pane]`, `/export [md|json]`
 - **Smart Paste**: `/paste`, `/paste list`, `/paste preview <id>`, `/paste edit <id>`, `/paste expand`, `/paste collapse`, `/paste clear`, `/paste settings`
 - **Workspace & tools**: `/files`, `/search`, `/symbols <path>`, `/lsp <op> <path> [line] [col]`, `/index [query]`, `/deps <path>`, `/bg <cmd>`, `/jobs`, `/job <id>`, `/kill <id>`, `/skills`, `/skill <name>`, `/mcp [tools <server>]`, `/subagents`, `/queue [clear|drop <n>]`

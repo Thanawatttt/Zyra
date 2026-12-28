@@ -39,7 +39,7 @@ pub enum Mode {
     Yolo,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub agent: Agent,
@@ -94,14 +94,14 @@ impl Default for PasteConfig {
     }
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProcessPolicy {
     pub max_memory_mb: Option<u64>,
     pub max_cpu_seconds: Option<u64>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Hook {
     pub program: String,
     #[serde(default)]
@@ -110,7 +110,7 @@ pub struct Hook {
     pub timeout_ms: u64,
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Hooks {
     pub pre_edit: Vec<Hook>,
@@ -118,7 +118,7 @@ pub struct Hooks {
     pub pre_command: Vec<Hook>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct McpServer {
     pub program: String,
     #[serde(default)]
@@ -127,7 +127,7 @@ pub struct McpServer {
     pub timeout_ms: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct LanguageServer {
     pub program: String,
     pub language_id: String,
@@ -141,7 +141,7 @@ fn lsp_timeout() -> u64 {
     15_000
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Agent {
     pub default_model: String,
@@ -161,7 +161,7 @@ impl Default for Agent {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Provider {
     #[serde(rename = "type", default)]
     pub kind: ProviderKind,
@@ -172,7 +172,7 @@ pub struct Provider {
     pub proxy: Option<String>,
 }
 
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProviderKind {
     #[default]
@@ -190,7 +190,7 @@ impl Provider {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Model {
     pub provider: String,
@@ -216,7 +216,7 @@ impl Default for Model {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Retry {
     pub enabled: bool,
@@ -246,7 +246,7 @@ impl Default for Retry {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContextConfig {
     pub auto_compact: bool,
@@ -264,7 +264,7 @@ impl Default for ContextConfig {
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Permissions {
     pub auto_programs: Vec<String>,
@@ -273,6 +273,102 @@ pub struct Permissions {
 }
 
 impl Config {
+    pub fn save(&self, path: &std::path::Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let encoded = toml::to_string_pretty(self).context("serialize configuration")?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        std::io::Write::write_all(&mut temp, encoded.as_bytes())?;
+        temp.as_file().sync_all()?;
+        temp.persist(path).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    pub fn load_user_env(config_path: &std::path::Path) {
+        let Some(parent) = config_path.parent() else {
+            return;
+        };
+        let env_file = parent.join("credentials.env");
+        let Ok(content) = fs::read_to_string(env_file) else {
+            return;
+        };
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((key, value)) = trimmed.split_once('=') {
+                let key = key.trim();
+                let value = value.trim();
+                if valid_env_name(key) && env::var_os(key).is_none() {
+                    // Safety: called on startup or single-worker config update before spawning
+                    // network requests; Zyra's TUI thread does not read arbitrary env vars.
+                    unsafe {
+                        env::set_var(key, value);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn save_user_env_key(
+        config_path: &std::path::Path,
+        env_name: &str,
+        secret: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            valid_env_name(env_name),
+            "invalid environment variable name"
+        );
+        anyhow::ensure!(
+            !secret.contains(['\n', '\r', '\0']),
+            "API key must be a single line"
+        );
+        let parent = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        fs::create_dir_all(parent)?;
+        let env_file = parent.join("credentials.env");
+        let mut entries: BTreeMap<String, String> = BTreeMap::new();
+        if let Ok(existing) = fs::read_to_string(&env_file) {
+            for line in existing.lines() {
+                let trimmed = line.trim();
+                if let Some((k, v)) = trimmed.split_once('=')
+                    && valid_env_name(k.trim())
+                {
+                    entries.insert(k.trim().to_owned(), v.trim().to_owned());
+                }
+            }
+        }
+        entries.insert(env_name.to_owned(), secret.to_owned());
+        let mut encoded = String::new();
+        for (k, v) in entries {
+            encoded.push_str(&format!("{k}={v}\n"));
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        std::io::Write::write_all(&mut temp, encoded.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = temp
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        temp.as_file().sync_all()?;
+        temp.persist(&env_file).map_err(|e| e.error)?;
+        // Safety: updates the worker-configured provider key in-process.
+        unsafe {
+            env::set_var(env_name, secret);
+        }
+        Ok(())
+    }
+
     pub fn load(path: &std::path::Path) -> Result<Self> {
         let mut config: Self = match fs::read_to_string(path) {
             Ok(text) => toml::from_str(&text).map_err(|err| {
@@ -350,6 +446,15 @@ impl Config {
     }
 }
 
+pub fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 pub fn redact(mut text: String, secrets: &[String]) -> String {
     for secret in secrets {
         if text.contains(secret) {
@@ -357,4 +462,43 @@ pub fn redact(mut text: String, secrets: &[String]) -> String {
         }
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saves_config_without_embedding_secret_and_persists_env_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let mut cfg = Config::default();
+        cfg.providers.insert(
+            "demo".into(),
+            Provider {
+                kind: ProviderKind::OpenaiCompatible,
+                base_url: "https://example.invalid/v1".into(),
+                api_key_env: Some("ZYRA_TEST_CRED_ENV".into()),
+                headers: BTreeMap::new(),
+                proxy: None,
+            },
+        );
+        cfg.models.insert(
+            "demo".into(),
+            Model {
+                provider: "demo".into(),
+                id: "demo-id".into(),
+                ..Model::default()
+            },
+        );
+        cfg.agent.default_model = "demo".into();
+        cfg.save(&cfg_path).unwrap();
+        Config::save_user_env_key(&cfg_path, "ZYRA_TEST_CRED_ENV", "dummy-local-value").unwrap();
+        let raw_toml = fs::read_to_string(&cfg_path).unwrap();
+        assert!(!raw_toml.contains("dummy-local-value"));
+        let env_raw = fs::read_to_string(dir.path().join("credentials.env")).unwrap();
+        assert!(env_raw.contains("ZYRA_TEST_CRED_ENV=dummy-local-value"));
+        let reloaded = Config::load(&cfg_path).unwrap();
+        assert_eq!(reloaded.models["demo"].id, "demo-id");
+    }
 }

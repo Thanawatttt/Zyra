@@ -30,6 +30,19 @@ pub enum Request {
     Slash(String),
     Draft(String),
     Select(String),
+    SaveConfig(ConfigForm),
+}
+
+#[derive(Clone, Debug)]
+pub struct ConfigForm {
+    pub provider_name: String,
+    pub provider_type: String,
+    pub base_url: String,
+    pub api_key_env: String,
+    pub api_key: String,
+    pub has_key: bool,
+    pub model_alias: String,
+    pub model_id: String,
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +75,7 @@ pub enum Event {
         models: Vec<ModelInfo>,
         thinking: String,
     },
+    ConfigModal(ConfigForm),
     Thinking(String),
     Usage {
         input: i64,
@@ -97,11 +111,13 @@ pub struct Launch {
 struct Worker {
     workspace: Workspace,
     config: Config,
+    config_path: PathBuf,
     config_dir: PathBuf,
     store: Store,
     lock: Option<File>,
     session: String,
     model: String,
+    fetched_models: Vec<String>,
     thinking: Option<String>,
     mode: Mode,
     history: Vec<(String, Message)>,
@@ -133,6 +149,7 @@ pub fn run(
 
 impl Worker {
     fn open(launch: Launch, events: Sender<Event>, approvals: Receiver<bool>) -> Result<Self> {
+        Config::load_user_env(&launch.config);
         let config = Config::load(&launch.config)?;
         let mut workspace =
             Workspace::open(&launch.root, config.permissions.protected_paths.clone())?;
@@ -176,11 +193,13 @@ impl Worker {
         let mut worker = Self {
             workspace,
             config,
+            config_path: launch.config,
             config_dir,
             store,
             session: String::new(),
             lock: None,
             model: default,
+            fetched_models: Vec::new(),
             thinking: None,
             mode,
             history: vec![],
@@ -290,6 +309,7 @@ impl Worker {
                     false,
                 ),
                 Request::Select(session) => (self.select(&session, None), false),
+                Request::SaveConfig(form) => (self.save_config(form), false),
             };
             if let Err(error) = result {
                 self.send(Event::Reset);
@@ -339,8 +359,8 @@ impl Worker {
             Usage::default(),
         )?;
         if first && self.store.session(&self.session)?.title == "New session" {
-            self.store
-                .rename(&self.session, preview(&title_source, 100))?;
+            let generated = generate_title(&title_source);
+            self.store.rename(&self.session, &generated)?;
         }
         self.turn(&turn, cancel)
     }
@@ -985,9 +1005,20 @@ impl Worker {
                 return self.select(&new, None);
             }
             "/rename" => {
-                ensure!(!arg.is_empty(), "usage: /rename <title>");
-                self.store.rename(&self.session, arg)?;
-                format!("Session renamed to {arg}")
+                ensure!(!arg.is_empty(), "usage: /rename <title|auto>");
+                let title = if arg == "auto" {
+                    let first_user = self
+                        .history
+                        .iter()
+                        .find(|(_, m)| m.role == "user")
+                        .map(|(_, m)| m.display.as_deref().unwrap_or(m.content.as_str()))
+                        .unwrap_or("New session");
+                    generate_title(first_user)
+                } else {
+                    arg.to_owned()
+                };
+                self.store.rename(&self.session, &title)?;
+                format!("Session renamed to {title}")
             }
             "/export" => {
                 let session = self.store.session(&self.session)?;
@@ -1021,8 +1052,12 @@ impl Worker {
                 format!("Exported {}", path.display())
             }
             "/model" | "/models" => {
-                if arg.is_empty() {
-                    let models = self
+                if arg.is_empty() || arg == "fetch" {
+                    let should_fetch = command == "/models" || arg == "fetch";
+                    if should_fetch {
+                        self.fetch_models_into_cache();
+                    }
+                    let mut models: Vec<ModelInfo> = self
                         .config
                         .models
                         .iter()
@@ -1035,6 +1070,23 @@ impl Worker {
                             active: alias == &self.model,
                         })
                         .collect();
+                    let default_ctx = self
+                        .config
+                        .models
+                        .get(&self.model)
+                        .map_or(32_768, |m| m.context_window);
+                    for id in &self.fetched_models {
+                        if !models.iter().any(|m| m.alias == *id || m.id == *id) {
+                            models.push(ModelInfo {
+                                alias: id.clone(),
+                                provider: "live".into(),
+                                id: id.clone(),
+                                context_window: default_ctx,
+                                reasoning: None,
+                                active: id == &self.model,
+                            });
+                        }
+                    }
                     let thinking = self
                         .thinking
                         .clone()
@@ -1042,6 +1094,18 @@ impl Worker {
                     self.send(Event::Models { models, thinking });
                     return Ok(());
                 } else {
+                    if !self.config.models.contains_key(arg)
+                        && self.fetched_models.iter().any(|id| id == arg)
+                        && let Some(current) = self.config.models.get(&self.model).cloned()
+                    {
+                        self.config.models.insert(
+                            arg.to_owned(),
+                            crate::config::Model {
+                                id: arg.to_owned(),
+                                ..current
+                            },
+                        );
+                    }
                     self.config.profile(arg)?;
                     self.store.select_model(&self.session, arg)?;
                     self.model = arg.into();
@@ -1054,6 +1118,59 @@ impl Worker {
                     }
                     self.send(Event::Status(format!("Model · {}", self.model)));
                     format!("Model · {}", self.model)
+                }
+            }
+            "/config" => {
+                let (sub, rest) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
+                let rest = rest.trim();
+                match sub {
+                    "" => {
+                        let form = self.current_config_form();
+                        self.send(Event::ConfigModal(form));
+                        return Ok(());
+                    }
+                    "show" => {
+                        let f = self.current_config_form();
+                        format!(
+                            "Provider: {} ({})\nBase URL: {}\nAPI Key Env: {} ({})\nModel: {} ({})",
+                            f.provider_name,
+                            f.provider_type,
+                            f.base_url,
+                            if f.api_key_env.is_empty() {
+                                "(none)"
+                            } else {
+                                &f.api_key_env
+                            },
+                            if f.has_key { "configured" } else { "not set" },
+                            f.model_alias,
+                            f.model_id
+                        )
+                    }
+                    "url" => {
+                        ensure!(!rest.is_empty(), "usage: /config url <https://...>");
+                        let mut form = self.current_config_form();
+                        form.base_url = rest.to_owned();
+                        self.save_config(form)?;
+                        format!("Updated base URL to {rest}")
+                    }
+                    "model" => {
+                        ensure!(!rest.is_empty(), "usage: /config model <model-id>");
+                        let mut form = self.current_config_form();
+                        form.model_id = rest.to_owned();
+                        self.save_config(form)?;
+                        format!("Updated model ID to {rest}")
+                    }
+                    "type" => {
+                        ensure!(
+                            matches!(rest, "openai-compatible" | "openai-responses" | "anthropic"),
+                            "usage: /config type [openai-compatible|openai-responses|anthropic]"
+                        );
+                        let mut form = self.current_config_form();
+                        form.provider_type = rest.to_owned();
+                        self.save_config(form)?;
+                        format!("Updated provider type to {rest}")
+                    }
+                    _ => bail!("usage: /config [show|url <url>|model <id>|type <kind>]"),
                 }
             }
             "/thinking" | "/reasoning" => {
@@ -1189,6 +1306,118 @@ impl Worker {
         Ok(())
     }
 
+    fn fetch_models_into_cache(&mut self) {
+        let Ok((provider, model)) = self.config.profile(&self.model) else {
+            return;
+        };
+        let provider = provider.clone();
+        let provider_key = model.provider.clone();
+        if !self.backends.contains_key(&provider_key)
+            && let Ok(backend) = Backend::new(&provider, &self.config.retry)
+        {
+            self.backends.insert(provider_key.clone(), backend);
+        }
+        let Some(backend) = self.backends.get(&provider_key) else {
+            return;
+        };
+        match backend.fetch_models(&Cancel::default()) {
+            Ok(ids) => {
+                let count = ids.len();
+                self.fetched_models = ids;
+                self.send(Event::Status(format!(
+                    "Fetched {count} models from {provider_key}"
+                )));
+            }
+            Err(err) => {
+                self.send(Event::Status(format!("Could not fetch /models: {err}")));
+            }
+        }
+    }
+
+    fn current_config_form(&self) -> ConfigForm {
+        let (provider_name, model_id) = self
+            .config
+            .models
+            .get(&self.model)
+            .map(|m| (m.provider.clone(), m.id.clone()))
+            .unwrap_or_else(|| ("default".into(), String::new()));
+        let provider = self.config.providers.get(&provider_name);
+        let provider_type = match provider.map(|p| p.kind) {
+            Some(crate::config::ProviderKind::OpenaiResponses) => "openai-responses",
+            Some(crate::config::ProviderKind::Anthropic) => "anthropic",
+            _ => "openai-compatible",
+        }
+        .to_owned();
+        let base_url = provider.map(|p| p.base_url.clone()).unwrap_or_default();
+        let api_key_env = provider
+            .and_then(|p| p.api_key_env.clone())
+            .unwrap_or_else(|| "ZYRA_API_KEY".into());
+        let has_key = std::env::var(&api_key_env).is_ok_and(|v| !v.is_empty());
+        ConfigForm {
+            provider_name,
+            provider_type,
+            base_url,
+            api_key_env,
+            api_key: String::new(),
+            has_key,
+            model_alias: self.model.clone(),
+            model_id,
+        }
+    }
+
+    fn save_config(&mut self, form: ConfigForm) -> Result<()> {
+        let base_url = form.base_url.trim().trim_end_matches('/').to_owned();
+        ensure!(
+            base_url.starts_with("https://") || base_url.starts_with("http://"),
+            "base URL must start with http:// or https://"
+        );
+        let kind = match form.provider_type.as_str() {
+            "openai-responses" => crate::config::ProviderKind::OpenaiResponses,
+            "anthropic" => crate::config::ProviderKind::Anthropic,
+            _ => crate::config::ProviderKind::OpenaiCompatible,
+        };
+        let env_name = form.api_key_env.trim().to_owned();
+        if !env_name.is_empty() {
+            ensure!(
+                crate::config::valid_env_name(&env_name),
+                "API key env name must be letters, digits, or underscores"
+            );
+        }
+        if !form.api_key.trim().is_empty() {
+            let target_env = if env_name.is_empty() {
+                "ZYRA_API_KEY"
+            } else {
+                &env_name
+            };
+            Config::save_user_env_key(&self.config_path, target_env, form.api_key.trim())?;
+        }
+        let provider_entry = self
+            .config
+            .providers
+            .entry(form.provider_name.clone())
+            .or_insert_with(|| crate::config::Provider {
+                kind,
+                base_url: base_url.clone(),
+                api_key_env: None,
+                headers: std::collections::BTreeMap::new(),
+                proxy: None,
+            });
+        provider_entry.kind = kind;
+        provider_entry.base_url = base_url;
+        provider_entry.api_key_env = (!env_name.is_empty()).then_some(env_name);
+        if let Some(model) = self.config.models.get_mut(&form.model_alias)
+            && !form.model_id.trim().is_empty()
+        {
+            model.id = form.model_id.trim().to_owned();
+        }
+        self.config.save(&self.config_path)?;
+        self.backends.clear();
+        self.secrets = self.config.secrets();
+        self.fetched_models.clear();
+        self.send(Event::Status("Configuration saved".into()));
+        Ok(())
+    }
+
     fn checkpoint_id(&self, arg: &str, state: &str) -> Result<String> {
         if !arg.is_empty() {
             return Ok(arg.into());
@@ -1200,6 +1429,77 @@ impl Worker {
             .and_then(|c| c["id"].as_str().map(str::to_owned))
             .context("no matching checkpoint")
     }
+}
+
+pub fn generate_title(input: &str) -> String {
+    let mut cleaned = String::new();
+    let mut rest = input;
+    // Strip inline paste placeholders like "[Pasted text #1 +12 lines]"
+    while let Some(start) = rest.find("[Pasted text #") {
+        cleaned.push_str(&rest[..start]);
+        if let Some(end) = rest[start..].find(']') {
+            rest = &rest[start + end + 1..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    cleaned.push_str(rest);
+    let collapsed = cleaned
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("```"))
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut text = collapsed.as_str();
+    let lower = text.to_ascii_lowercase();
+    for prefix in [
+        "can you please ",
+        "could you please ",
+        "would you please ",
+        "please ",
+        "can you ",
+        "could you ",
+        "help me ",
+        "i want to ",
+        "i need to ",
+    ] {
+        if lower.starts_with(prefix) && text.len() > prefix.len() + 3 {
+            text = text[prefix.len()..].trim_start();
+            break;
+        }
+    }
+    let text = text.trim_end_matches(['.', '!', '?', ':', ';']);
+    if text.is_empty() {
+        return "New session".to_owned();
+    }
+    let max_chars = 48;
+    let clipped = if text.chars().count() > max_chars {
+        let end = text
+            .char_indices()
+            .nth(max_chars)
+            .map_or(text.len(), |(i, _)| i);
+        let slice = &text[..end];
+        slice
+            .rfind(' ')
+            .filter(|&i| i > 12)
+            .map_or(slice, |i| &slice[..i])
+            .trim_end_matches([',', '.', '-', ';', ':'])
+    } else {
+        text
+    };
+    let mut chars = clipped.chars();
+    let Some(first) = chars.next() else {
+        return "New session".to_owned();
+    };
+    let mut title = String::new();
+    for c in first.to_uppercase() {
+        title.push(c);
+    }
+    title.push_str(chars.as_str());
+    title
 }
 
 fn display_workspace_path(root: &std::path::Path) -> String {
@@ -1508,7 +1808,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/paste", "Manage smart/collapsed pasted content"),
     ("/export", "Export Markdown or JSON"),
     ("/model", "Select model and thinking level"),
-    ("/models", "Open model selector"),
+    ("/models", "Fetch live models and open selector"),
+    ("/config", "Configure endpoint URL, API key, model"),
     ("/thinking", "Select reasoning / thinking level"),
     ("/reasoning", "Select reasoning / thinking level"),
     ("/providers", "List configured providers"),
@@ -1577,5 +1878,27 @@ mod tests {
         display.last = Instant::now() - Duration::from_secs(1);
         display.push("123 suffix");
         assert!(matches!(rx.recv().unwrap(),Event::Delta(s) if s=="prefix [redacted] suffix"));
+    }
+
+    #[test]
+    fn generates_clean_session_titles() {
+        assert_eq!(
+            generate_title("Can you please fix the chunk unload bug?"),
+            "Fix the chunk unload bug"
+        );
+        assert_eq!(
+            generate_title("Explain this:\n[Pasted text #1 +120 lines]"),
+            "Explain this"
+        );
+        assert_eq!(
+            generate_title("   [Pasted text #1 +5 lines]  "),
+            "New session"
+        );
+        assert_eq!(generate_title("แก้ไขบั๊กโหลดแผนที่"), "แก้ไขบั๊กโหลดแผนที่");
+        let long = generate_title(
+            "Implement a comprehensive multi-platform build and release pipeline for Windows and Linux",
+        );
+        assert!(long.len() <= 48);
+        assert!(!long.ends_with(' '));
     }
 }
