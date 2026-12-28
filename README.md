@@ -1,5 +1,10 @@
 ﻿# Zyra
 
+[![Rust](https://img.shields.io/badge/rust-%3E%3D1.88-orange?style=flat)](https://www.rust-lang.org)
+[![Version](https://img.shields.io/badge/version-v0.1.0-007ec6?style=flat)](https://github.com/Thanawatttt/Zyra)
+[![Build](https://img.shields.io/github/actions/workflow/status/Thanawatttt/Zyra/ci.yml?branch=main&label=build&style=flat)](https://github.com/Thanawatttt/Zyra/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT-4c1?style=flat)](LICENSE)
+
 Zyra is a fast, MIT-licensed native terminal coding agent written in Rust. It connects to your own LLM endpoint, searches and edits workspaces natively with revision-checked transactions, and keeps sessions, pastes, and checkpoints in local SQLite.
 
 ## Features
