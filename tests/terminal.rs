@@ -35,7 +35,8 @@ fn pseudo_terminal_renders_and_restores_after_resize() {
         0
     );
     let mut master = unsafe { File::from_raw_fd(master) };
-    let slave = unsafe { File::from_raw_fd(slave) };
+    let mut slave = unsafe { File::from_raw_fd(slave) };
+    slave.write_all(b"previous shell output\r\n").unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_zyra"))
         .args(["--workspace"])
         .arg(workspace.path())
@@ -102,5 +103,17 @@ fn pseudo_terminal_renders_and_restores_after_resize() {
         rendered.extend(bytes);
     }
     assert!(status.success(), "{}", String::from_utf8_lossy(&rendered));
+    let sequence = |needle: &[u8]| {
+        rendered
+            .windows(needle.len())
+            .position(|bytes| bytes == needle)
+            .unwrap()
+    };
+    let clear = b"\x1b[2J\x1b[1;1H";
+    let alternate = b"\x1b[?1049h";
+    let enter = sequence(alternate);
+    assert!(sequence(b"previous shell output") < sequence(clear));
+    assert!(sequence(clear) < enter);
+    assert!(rendered[enter + alternate.len()..].starts_with(clear));
     assert!(rendered.windows(8).any(|s| s == b"\x1b[?1049l"));
 }

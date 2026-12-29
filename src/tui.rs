@@ -12,13 +12,13 @@ use crate::{
 };
 use anyhow::Result;
 use crossterm::{
-    cursor::Show,
+    cursor::{MoveTo, Show},
     event::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
         KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
     },
     execute,
-    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{self, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{
     Terminal,
@@ -1472,7 +1472,11 @@ pub fn run(
     let mut stdout = io::stdout();
     execute!(
         stdout,
+        terminal::Clear(ClearType::All),
+        MoveTo(0, 0),
         EnterAlternateScreen,
+        terminal::Clear(ClearType::All),
+        MoveTo(0, 0),
         EnableBracketedPaste,
         EnableMouseCapture
     )?;

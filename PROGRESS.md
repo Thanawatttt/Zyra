@@ -389,3 +389,9 @@ Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and all stan
 - Finishing a streamed answer no longer replays the previous progress update. Compaction uses the same activity row.
 
 Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and standard tests passed (77 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test). A separate 58-column pseudo-terminal run verified the animated dots, removal of Thinking prefixes, and replacement of streamed updates with a local mock provider. Opt-in benchmarks and the real language-server test were not run.
+
+## Clear terminal on interactive startup
+
+Zyra clears the visible terminal and positions the cursor at the top left before entering the alternate screen. It also clears the alternate screen before the first frame.
+
+Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and the standard suite passed (77 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test). The pseudo-terminal test seeds previous shell output and checks the order of startup clears, resize handling, and terminal restoration. Opt-in benchmarks and the real language-server test were not run.
