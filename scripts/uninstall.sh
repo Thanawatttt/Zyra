@@ -1,4 +1,4 @@
-﻿#!/bin/sh
+#!/bin/sh
 set -eu
 
 prefix=${PREFIX:-"$HOME/.local"}

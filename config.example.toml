@@ -38,6 +38,7 @@ auto_compact = true
 compact_threshold = 0.85
 preserve_recent_turns = 8
 workspace_memory = true
+optimize_thai_prompt = true
 
 [updates]
 check_on_start = true

@@ -40,6 +40,10 @@ pub fn schemas(with_mcp: bool, with_web_search: bool) -> Vec<Value> {
             json!({"program":string,"args":{"type":"array","items":string},"cwd":string,"timeout_ms":integer}),vec!["program"]),
         ("task","List, inspect, or kill background command tasks started with execute background=true or /bg.",
             json!({"operation":{"enum":["list","status","kill"]},"id":string}),vec![]),
+        ("todo","Self-plan your session goal and todo checklist (shown live to the user). Create a goal and todos before multi-step work, keep one item in_progress while working, and mark each done right after verifying it.",
+            json!({"goal":string,"todos":{"type":"array","items":{"type":"object","properties":{"title":string,"status":{"enum":["pending","in_progress","done","skipped"]}},"required":["title"]}}}),vec![]),
+        ("subagent","Delegate focused work in an isolated context with strict budgets and auto role inference (research|review|verify|coder). Pass tasks ([{role,task}], 1-4 read-only) to run in parallel.",
+            json!({"role":{"enum":["research","review","verify","coder"]},"task":string,"tasks":{"type":"array","items":{"type":"object","properties":{"role":string,"task":string},"required":["task"]}},"max_rounds":integer}),vec![]),
         ("checkpoint","List edit checkpoints or view a checkpoint diff by ID.",
             json!({"id":string}),vec![]),
         ("batch","Run independent explore, search or read operations, each with a tool field. Ordered results.",
@@ -88,7 +92,15 @@ impl Dispatcher<'_> {
         self.cancel.check()?;
         let effect = matches!(
             call.name.as_str(),
-            "edit" | "refactor" | "execute" | "verify" | "task" | "mcp" | "ask_user" | "web_search"
+            "edit"
+                | "refactor"
+                | "execute"
+                | "verify"
+                | "task"
+                | "todo"
+                | "mcp"
+                | "ask_user"
+                | "web_search"
         );
         let args = call.args()?;
         if let Claim::Return(result) = self.store.claim(self.session, self.turn, call, effect)? {
@@ -118,6 +130,7 @@ impl Dispatcher<'_> {
             "edit" | "refactor" => self.edit(tool, args),
             "execute" | "verify" => self.run_process(args),
             "task" => self.manage_task(args),
+            "todo" => self.update_todo(args),
             "mcp" => self.mcp(args),
             "web_search" => {
                 let config = self.web_search.context("web search is not configured")?;
@@ -350,6 +363,44 @@ impl Dispatcher<'_> {
             "path":c.path,"revision":c.after.as_ref().map(|data|editing::revision(data))
         })).collect::<Vec<_>>(),"diff":hashline,"diff_format":"hashline"}),
         )
+    }
+
+    fn update_todo(&mut self, args: &Value) -> Result<Value> {
+        let mut goal = self.store.goal(self.session)?;
+        if let Some(raw_goal) = args.get("goal").and_then(Value::as_str) {
+            let trimmed = preview(raw_goal.trim(), 240);
+            self.store.set_goal(self.session, trimmed)?;
+            goal = trimmed.to_owned();
+        }
+        let mut tasks = self.store.tasks(self.session)?;
+        if let Some(items) = args.get("todos").and_then(Value::as_array) {
+            ensure!(items.len() <= 50, "todo list limit is 50 items");
+            let mut next = Vec::with_capacity(items.len());
+            for item in items {
+                let title = preview(field(item, "title")?.trim(), 200);
+                ensure!(!title.is_empty(), "todo title must not be empty");
+                let status = match item["status"].as_str().unwrap_or("pending") {
+                    "pending" | "in_progress" | "done" | "skipped" => {
+                        item["status"].as_str().unwrap_or("pending")
+                    }
+                    _ => bail!("todo status must be pending, in_progress, done, or skipped"),
+                };
+                next.push(json!({
+                    "title": title,
+                    "status": status,
+                    "done": status == "done",
+                }));
+            }
+            self.store.set_tasks(self.session, &next)?;
+            tasks = next;
+        }
+        let done = tasks.iter().filter(|t| t["done"] == true).count();
+        Ok(json!({
+            "goal": goal,
+            "done": done,
+            "total": tasks.len(),
+            "todos": tasks,
+        }))
     }
 
     fn manage_task(&mut self, args: &Value) -> Result<Value> {

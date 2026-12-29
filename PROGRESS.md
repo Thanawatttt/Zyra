@@ -506,3 +506,112 @@ Conditions: single invocation on local Windows temp directories, uncontrolled OS
 | Compression (360,031 raw bytes → 111 bytes) | 2.84 ms |
 | Native 2-stage pipeline (`git \| git`) | 77.64 ms |
 | Structured process capture (`git --version`) | 80.64 ms |
+
+## 2026-12-29 — Persistent Goal & Todo Checklist Box
+
+### Changes
+
+- `src/store.rs`: bumped SQLite schema from `user_version = 3` to `4`, adding `goal TEXT NOT NULL DEFAULT ''` (migrated safely via `PRAGMA table_info(sessions)`), copied `goal` on `fork()`, and added `goal()` / `set_goal()`.
+- `src/tools.rs`: added compact `todo` tool (`goal` and `todos: [{title, status}]` with `pending|in_progress|done|skipped`, 50-item cap, ledger-recorded as a side effect) keeping `done` in sync for backward compatibility.
+- `src/agent.rs`: added `Event::Goal(String)`, live post-tool UI sync after `todo` calls, `/goal [clear|<objective>]`, `/todo` (and enhanced `/tasks`) supporting `list|add|start|done|undo|rm|clear|box`, and guidance in `SYSTEM`.
+- `src/tui.rs`: added `todo_box` (enabled automatically whenever a goal or todo exists, toggleable via `/todo box` or `/goal box`), `draw_todo_box` right above the composer/activity line with live progress bar (`███░░░ 1/3 (33%)`) and colored status badges (`[✓]`, `[●]`, `[−]`, `[ ]`), compact 1-line narrow layout (`<52` cols), and upgraded `Session (Ctrl+T)` side pane to display `Goal`, progress bar, and todo statuses.
+
+### Verification Gates (Windows x86-64 MSVC)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Pass |
+| `cargo clippy --locked --all-targets -- -D warnings` | Pass |
+| `cargo test --locked` | Pass (89 unit tests, 3 `mock_agent` integration tests; `benchmarks` and `language_server` ignored by default, `terminal` has 0 Windows tests) |
+
+New/expanded tests verified: `store::tests::migrates_v1_database_and_supports_pin_archive_fork_tasks_delete` (added `goal` + `fork` checks) and `tui::tests::goal_and_todo_box_renders_progress_and_statuses`.
+
+### Not Run
+
+- Unix PTY smoke test (`tests/terminal.rs`), `tests/language_server.rs`, and release-mode benchmarks were not rerun for this change.
+
+### Follow-up: AI Self-Planning Context Injection
+
+- `src/agent.rs`, `src/tools.rs`, `src/tui.rs`: tightened `SYSTEM` and `todo` tool description so the AI self-plans a `goal` and checklist (keeping one item `in_progress`, marking items `done` as verified), injected the active `goal` + `todos` into the system message on every request via `attach_todo_state` (surviving compaction and `/resume`), and renamed the inline box title to `Agent Goal & Todo`.
+- Verified on Windows x86-64 MSVC: `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked` passed (90 unit tests, 3 `mock_agent` integration tests; added `agent::tests::attaches_ai_goal_and_todo_state_to_system_context`).
+
+## 2026-12-29 — Autonomous `/goal` Execution Loop & Smart Subagent System
+
+### Changes
+
+- `src/agent.rs`, `src/tui.rs`:
+  - Added `Request::Goal(String, Cancel)` and `Worker::run_goal` (bounded to 5 autonomous rounds): saves the new goal, clears the old checklist so the agent self-plans fresh todos, runs the initial goal turn, and automatically issues follow-up continuation turns whenever `pending` or `in_progress` todos remain until every item is `done`/`skipped` (or cancelled via `Esc`).
+  - Routed `/goal <objective>` in TUI to `Request::Goal` while keeping `/goal`, `/goal clear`, and `/goal box` intact.
+  - Compacted `SYSTEM` prompt so token budgets remain tight while covering `todo`, `background=true`, and `subagent`.
+- `src/subagent.rs`, `src/tools.rs`, `src/agent.rs`:
+  - Added `Role` (`research`, `review`, `verify`, `coder`) with automatic task-based role inference (`Role::infer`), role-scoped tool allowlists (no recursive `subagent` tool), read-only permission ceiling (`research`/`review` always capped at `Mode::Plan` even under parent `YOLO`), `RunRecord` history, and compact `subagent` tool schema supporting single delegation or 1–4 parallel read-only tasks (`std::thread::scope`).
+  - Isolated subagent conversation histories so only compact summaries + metrics return to the parent agent; recorded claims in the session ledger before dispatch; upgraded `/subagents` to show roles, policy, and `recent_runs`.
+
+### Verification Gates (Windows x86-64 MSVC)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Pass |
+| `cargo clippy --locked --all-targets -- -D warnings` | Pass |
+| `cargo test --locked` | Pass (94 unit tests, 3 `mock_agent` integration tests; `benchmarks` and `language_server` ignored by default, `terminal` has 0 Windows tests) |
+
+New tests verified: `tui::tests::goal_command_dispatches_autonomous_goal_request`, `agent::tests::goal_loop_continues_until_all_todos_complete`, `subagent::tests::infers_roles_and_caps_readonly_permissions`, and `agent::tests::subagent_infers_role_isolates_context_and_runs_parallel_readonly` (local `127.0.0.1` mock providers).
+
+### Not Run
+
+- Unix PTY smoke test (`tests/terminal.rs`), `tests/language_server.rs`, and release-mode benchmarks were not rerun for this change.
+
+## 2026-12-29 — Safe Thai Prompt Token Optimizer (`/thai`)
+
+### Changes
+
+- `src/thai.rs`, `src/lib.rs`: added local pure-Rust Thai prompt optimizer (`optimize`, `has_thai`, `estimate_tokens`) that strips invisible zero-width characters/BOM, collapses accidental 3+ repeated Thai chars and repeated `?`/`!`, trims non-essential polite/filler wrappers, and collapses extra spaces/blank lines while preserving fenced code blocks, inline code, URLs, and `<attached_file>` blocks untouched. Leaves English-only and politeness-only prompts unchanged.
+- `src/config.rs`, `config.example.toml`: added `[context].optimize_thai_prompt` (default `true`).
+- `src/agent.rs`: wired optimization into `prompt_with_attachments` (keeps the user's original prompt in `display`, sends the trimmed text to the model, and emits `Thai opt · ~X → ~Y tok (saved ~Z)` in status), plus `/thai [on|off|test <text>]`.
+
+### Verification Gates (Windows x86-64 MSVC)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Pass |
+| `cargo clippy --locked --all-targets -- -D warnings` | Pass |
+| `cargo test --locked` | Pass (97 unit tests, 3 `mock_agent` integration tests; `benchmarks` and `language_server` ignored by default, `terminal` has 0 Windows tests) |
+
+New tests verified: `thai::tests::optimizes_thai_fillers_elongation_and_zero_width_chars`, `thai::tests::preserves_code_blocks_urls_and_attached_files`, and `thai::tests::leaves_english_and_politeness_only_prompts_safe`.
+
+## 2026-12-29 — Live Background Job Elapsed Timer & Task Card Summary
+
+### Changes
+
+- `src/process.rs`: added `BackgroundJobs::running_snapshots` returning `(id, label, elapsed_ms, timeout_ms)` for active jobs.
+- `src/agent.rs`: added `RunningJob`, `Event::RunningJobs`, and `Worker::emit_running_jobs()` called after `execute`, `/bg`, `/kill`, and `handle_job_done`.
+- `src/tui.rs`: added `format_elapsed` (`14s`, `12m 34s`, `1h 05m`), live `running_jobs` timer right above the composer even while idle (plus `bg job-1 Xm` hint while busy and `Running (N)` list inside `Session (Ctrl+T)`), and updated `tool_label` so background `execute` cards show `Background task <id> · running · timeout <dur>` instead of `Result available · Ctrl+O`.
+
+### Verification Gates (Windows x86-64 MSVC)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Pass |
+| `cargo clippy --locked --all-targets -- -D warnings` | Pass |
+| `cargo test --locked` | Pass (98 unit tests, 3 `mock_agent` integration tests; `benchmarks` and `language_server` ignored by default, `terminal` has 0 Windows tests) |
+
+New test verified: `tui::tests::running_background_job_shows_live_elapsed_minutes`.
+
+## 2026-12-29 — Collapsible Side Tab (Folder, Model, Tokens, Diff) & Version 0.2.9
+
+### Changes
+
+- `Cargo.toml`, `Cargo.lock`, `docs/index.html`, `docs/docs.html`: bumped version from `0.2.5` to `0.2.9`.
+- `src/tui.rs`, `src/agent.rs`:
+  - Upgraded the right-side collapsible tab (adaptive width 24–44 cols, open/close via clickable `[‹ Tab]` / `[› Tab]` button on the status bar, `Ctrl+T`, `/tab`, `/session pane`, or `/tasks pane`).
+  - Displays **Folder** + branch, **Model** + thinking + mode, **Tokens** (`In` / `Out` / `Total` + context usage bar), **Running** background jobs with live elapsed minutes, **Goal & Todo**, and colored **Diff** preview of edited files (scrollable via mouse wheel directly over the tab).
+
+### Verification Gates (Windows x86-64 MSVC)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Pass |
+| `cargo clippy --locked --all-targets -- -D warnings` | Pass |
+| `cargo test --locked` | Pass (99 unit tests, 3 `mock_agent` integration tests; `benchmarks` and `language_server` ignored by default, `terminal` has 0 Windows tests) |
+
+New test verified: `tui::tests::side_tab_toggles_by_click_and_shows_folder_model_tokens_diff`.

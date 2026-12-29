@@ -1,6 +1,6 @@
 [package]
 name = "zyra"
-version = "0.2.5"
+version = "0.2.9"
 edition = "2024"
 rust-version = "1.88"
 description = "A native terminal coding agent with revision-checked workspace tools"

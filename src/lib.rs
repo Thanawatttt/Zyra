@@ -12,6 +12,7 @@ pub mod skills;
 pub mod store;
 pub mod subagent;
 pub mod syntax;
+pub mod thai;
 pub mod tools;
 pub mod tui;
 pub mod update;

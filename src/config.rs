@@ -277,6 +277,7 @@ pub struct ContextConfig {
     pub compact_threshold: f64,
     pub preserve_recent_turns: usize,
     pub workspace_memory: bool,
+    pub optimize_thai_prompt: bool,
 }
 
 impl Default for ContextConfig {
@@ -286,6 +287,7 @@ impl Default for ContextConfig {
             compact_threshold: 0.85,
             preserve_recent_turns: 8,
             workspace_memory: true,
+            optimize_thai_prompt: true,
         }
     }
 }

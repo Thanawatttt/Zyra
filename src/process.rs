@@ -564,6 +564,26 @@ impl BackgroundJobs {
         Ok(id)
     }
 
+    pub fn running_snapshots(&self) -> Vec<(String, String, u64, u64)> {
+        self.jobs
+            .iter()
+            .filter(|job| {
+                job.result
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_none()
+            })
+            .map(|job| {
+                (
+                    job.id.clone(),
+                    job.label.clone(),
+                    job.started.elapsed().as_millis() as u64,
+                    job.timeout_ms,
+                )
+            })
+            .collect()
+    }
+
     pub fn list(&self) -> Vec<Value> {
         self.jobs
             .iter()

@@ -108,7 +108,7 @@ impl Store {
         )?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         ensure!(
-            version <= 3,
+            version <= 4,
             "session database requires a newer Zyra version"
         );
         db.execute_batch(
@@ -120,7 +120,8 @@ impl Store {
                 output_tokens INTEGER NOT NULL DEFAULT 0,
                 pinned INTEGER NOT NULL DEFAULT 0,
                 archived INTEGER NOT NULL DEFAULT 0,
-                tasks TEXT NOT NULL DEFAULT '[]'
+                tasks TEXT NOT NULL DEFAULT '[]',
+                goal TEXT NOT NULL DEFAULT ''
              );
              CREATE INDEX IF NOT EXISTS sessions_activity ON sessions (workspace,updated);
              CREATE TABLE IF NOT EXISTS messages (
@@ -197,6 +198,17 @@ impl Store {
                  PRAGMA user_version=3;
                  COMMIT;",
             )?;
+        }
+        if version < 4 {
+            let existing: Vec<String> = db
+                .prepare("PRAGMA table_info(sessions)")?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<rusqlite::Result<_>>()?;
+            db.execute_batch("BEGIN IMMEDIATE;")?;
+            if !existing.iter().any(|c| c == "goal") {
+                db.execute_batch("ALTER TABLE sessions ADD COLUMN goal TEXT NOT NULL DEFAULT '';")?;
+            }
+            db.execute_batch("PRAGMA user_version=4; COMMIT;")?;
         }
         Ok(Self {
             db,
@@ -384,6 +396,7 @@ impl Store {
         let source = self.session(session)?;
         let history = self.history(session)?;
         let tasks = self.tasks(session)?;
+        let goal = self.goal(session)?;
         let summary: Option<String> = self
             .db
             .query_row(
@@ -400,14 +413,15 @@ impl Store {
         let ts = now();
         let tx = self.db.transaction()?;
         tx.execute(
-            "INSERT INTO sessions (id,title,workspace,model,created,updated,tasks) VALUES (?1,?2,?3,?4,?5,?5,?6)",
+            "INSERT INTO sessions (id,title,workspace,model,created,updated,tasks,goal) VALUES (?1,?2,?3,?4,?5,?5,?6,?7)",
             params![
                 new_id,
                 new_title,
                 source.workspace,
                 source.model,
                 ts,
-                serde_json::to_string(&tasks)?
+                serde_json::to_string(&tasks)?,
+                goal
             ],
         )?;
         for (turn, message) in history {
@@ -515,6 +529,23 @@ impl Store {
         let count = self.db.execute(
             "UPDATE sessions SET tasks=?2,updated=?3 WHERE id=?1",
             params![session, serde_json::to_string(tasks)?, now()],
+        )?;
+        ensure!(count == 1, "session not found");
+        Ok(())
+    }
+
+    pub fn goal(&self, session: &str) -> Result<String> {
+        self.db
+            .query_row("SELECT goal FROM sessions WHERE id=?1", [session], |r| {
+                r.get(0)
+            })
+            .context("session not found")
+    }
+
+    pub fn set_goal(&self, session: &str, goal: &str) -> Result<()> {
+        let count = self.db.execute(
+            "UPDATE sessions SET goal=?2,updated=?3 WHERE id=?1",
+            params![session, goal.trim(), now()],
         )?;
         ensure!(count == 1, "session not found");
         Ok(())
@@ -1310,6 +1341,10 @@ mod tests {
             .unwrap();
         let forked = store.fork(&s2, Some("branch")).unwrap();
         assert_eq!(store.tasks(&forked).unwrap()[0]["title"], "ship");
+        store.set_goal(&s2, "Ship v0.3").unwrap();
+        let forked_goal = store.fork(&s2, Some("Goal fork")).unwrap();
+        assert_eq!(store.goal(&s2).unwrap(), "Ship v0.3");
+        assert_eq!(store.goal(&forked_goal).unwrap(), "Ship v0.3");
         assert_eq!(store.history(&forked).unwrap().len(), 1);
 
         store.delete_session(&forked).unwrap();
