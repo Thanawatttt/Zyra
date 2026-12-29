@@ -2,7 +2,7 @@
   const prefersReduced =
     window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  // ===== 1. Animated Code-Drawn Pixel Gradient Z Emblem =====
+  // 1. Pixel-Art Gradient Z Logo (drawn via code)
   const Z_GRID = [
     '11111111111',
     '11111111111',
@@ -16,46 +16,35 @@
     '11111111111',
     '11111111111',
   ];
-
-  const Z_STOPS = [
-    [103, 232, 249], // cyan #67e8f9
-    [96, 165, 250],  // blue #60a5fa
-    [129, 140, 248], // indigo #818cf8
-    [192, 132, 252], // violet #c084fc
+  const STOPS = [
+    [103, 232, 249], // cyan
+    [96, 165, 250],  // blue
+    [129, 140, 248], // indigo
+    [192, 132, 252], // violet
   ];
 
   function lerpColor(t) {
-    const s = Math.max(0, Math.min(1, t)) * (Z_STOPS.length - 1);
-    const i = Math.min(Z_STOPS.length - 2, Math.floor(s));
+    const s = Math.max(0, Math.min(1, t)) * (STOPS.length - 1);
+    const i = Math.min(STOPS.length - 2, Math.floor(s));
     const f = s - i;
-    const r = Math.round(Z_STOPS[i][0] + (Z_STOPS[i + 1][0] - Z_STOPS[i][0]) * f);
-    const g = Math.round(Z_STOPS[i][1] + (Z_STOPS[i + 1][1] - Z_STOPS[i][1]) * f);
-    const b = Math.round(Z_STOPS[i][2] + (Z_STOPS[i + 1][2] - Z_STOPS[i][2]) * f);
-    return `rgb(${r}, ${g}, ${b})`;
+    const r = Math.round(STOPS[i][0] + (STOPS[i + 1][0] - STOPS[i][0]) * f);
+    const g = Math.round(STOPS[i][1] + (STOPS[i + 1][1] - STOPS[i][1]) * f);
+    const b = Math.round(STOPS[i][2] + (STOPS[i + 1][2] - STOPS[i][2]) * f);
+    return `rgb(${r},${g},${b})`;
   }
 
-  function roundRect(ctx, x, y, w, h, r) {
-    ctx.beginPath();
-    ctx.moveTo(x + r, y);
-    ctx.arcTo(x + w, y, x + w, y + h, r);
-    ctx.arcTo(x + w, y + h, x, y + h, r);
-    ctx.arcTo(x, y + h, x, y, r);
-    ctx.arcTo(x, y, x + w, y, r);
-    ctx.closePath();
-  }
-
-  const pixelZ = document.getElementById('hero-pixel-z');
-  if (pixelZ) {
-    const ctx = pixelZ.getContext('2d');
+  function drawPixelZCanvas(canvas) {
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const size = 72;
-    pixelZ.width = size * dpr;
-    pixelZ.height = size * dpr;
+    const size = 84;
+    canvas.width = size * dpr;
+    canvas.height = size * dpr;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const n = Z_GRID.length;
     const cell = (size - 8) / n;
-    const gap = 1.1;
+    const gap = 1.2;
     const pixels = [];
     for (let y = 0; y < n; y++) {
       for (let x = 0; x < n; x++) {
@@ -64,217 +53,137 @@
         }
       }
     }
-    let startTime = performance.now();
-    let hoverWave = -10;
-    const emblem = pixelZ.closest('.hero-emblem');
-    if (emblem) {
-      emblem.addEventListener('pointerenter', () => {
-        hoverWave = 0;
-      });
-      emblem.addEventListener('click', () => {
-        startTime = performance.now();
-        hoverWave = 0;
-      });
+
+    let start = performance.now();
+    let wave = -10;
+    const box = canvas.closest('.pixel-z-box');
+    if (box) {
+      box.addEventListener('pointerenter', () => { wave = 0; });
+      box.addEventListener('click', () => { start = performance.now(); wave = 0; });
     }
 
-    function drawPixelZ(now) {
+    function frame(now) {
       ctx.clearRect(0, 0, size, size);
-      const elapsed = (now - startTime) / 1000;
-      if (hoverWave >= 0) {
-        hoverWave += 0.04;
-        if (hoverWave > 2.2) hoverWave = -10;
+      const elapsed = (now - start) / 1000;
+      if (wave >= 0) {
+        wave += 0.045;
+        if (wave > 2.2) wave = -10;
       }
-
       for (const p of pixels) {
-        const reveal = prefersReduced ? 1 : Math.max(0, Math.min(1, (elapsed - p.diag * 0.72) / 0.28));
-        if (reveal <= 0) continue;
-
-        const shift = prefersReduced ? 0 : Math.sin(now * 0.0022 - p.diag * 3.8) * 0.12;
-        const pulse =
-          hoverWave >= 0 ? Math.max(0, 1 - Math.abs(p.diag * 1.4 - hoverWave) * 3.2) : 0;
+        const rev = prefersReduced ? 1 : Math.max(0, Math.min(1, (elapsed - p.diag * 0.65) / 0.25));
+        if (rev <= 0) continue;
+        const shift = prefersReduced ? 0 : Math.sin(now * 0.002 - p.diag * 3.2) * 0.1;
+        const pulse = wave >= 0 ? Math.max(0, 1 - Math.abs(p.diag * 1.4 - wave) * 3.0) : 0;
         const col = lerpColor((p.diag + shift + 1) % 1);
-        const s = (cell - gap) * (0.4 + 0.6 * reveal) * (1 + pulse * 0.22);
+        const s = (cell - gap) * (0.45 + 0.55 * rev) * (1 + pulse * 0.18);
         const cx = 4 + p.x * cell + cell / 2;
         const cy = 4 + p.y * cell + cell / 2;
-
         ctx.save();
-        ctx.globalAlpha = reveal;
+        ctx.globalAlpha = rev;
         ctx.shadowColor = col;
-        ctx.shadowBlur = pulse > 0.1 ? 10 : 5;
+        ctx.shadowBlur = pulse > 0.1 ? 10 : 4;
         ctx.fillStyle = col;
-        roundRect(ctx, cx - s / 2, cy - s / 2, s, s, 1.4);
-        ctx.fill();
-
-        ctx.shadowBlur = 0;
-        ctx.fillStyle = 'rgba(255,255,255,0.34)';
-        roundRect(ctx, cx - s / 2 + 0.6, cy - s / 2 + 0.5, Math.max(0, s - 1.2), 1.1, 0.5);
-        ctx.fill();
+        ctx.fillRect(cx - s / 2, cy - s / 2, s, s);
         ctx.restore();
       }
-      if (!prefersReduced) requestAnimationFrame(drawPixelZ);
+      if (!prefersReduced) requestAnimationFrame(frame);
     }
-    requestAnimationFrame(drawPixelZ);
+    requestAnimationFrame(frame);
   }
 
-  // ===== 2. Full-Viewport Animated Pixel-Spark Background Canvas =====
-  const bgCanvas = document.getElementById('bg-canvas');
-  if (bgCanvas && !prefersReduced) {
-    const ctx = bgCanvas.getContext('2d');
+  drawPixelZCanvas(document.getElementById('hero-pixel-z'));
+
+  // 2. Subtle Falling Terminal Matrix Pixels Background
+  const termCanvas = document.getElementById('term-canvas');
+  if (termCanvas && !prefersReduced) {
+    const ctx = termCanvas.getContext('2d');
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     let w = 0;
     let h = 0;
-    const mouse = { x: -999, y: -999 };
-    const count = 42;
-    const sparks = [];
+    const cols = [];
 
-    function resizeBg() {
+    function resize() {
       w = window.innerWidth;
       h = window.innerHeight;
-      bgCanvas.width = Math.max(1, Math.floor(w * dpr));
-      bgCanvas.height = Math.max(1, Math.floor(h * dpr));
+      termCanvas.width = Math.max(1, Math.floor(w * dpr));
+      termCanvas.height = Math.max(1, Math.floor(h * dpr));
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      cols.length = 0;
+      const count = Math.min(28, Math.floor(w / 52));
+      for (let i = 0; i < count; i++) {
+        cols.push({
+          x: (i + 0.5) * (w / count),
+          y: Math.random() * h,
+          speed: 0.25 + Math.random() * 0.55,
+          t: Math.random(),
+          glyph: ['0', '1', '·', '+', '│', '─'][Math.floor(Math.random() * 6)],
+        });
+      }
     }
+    resize();
+    window.addEventListener('resize', resize);
 
-    resizeBg();
-    for (let i = 0; i < count; i++) {
-      const size = Math.random() * 4 + 2.2;
-      sparks.push({
-        x: Math.random() * w,
-        y: Math.random() * h,
-        vx: (Math.random() - 0.5) * 0.25,
-        vy: -Math.random() * 0.35 - 0.08,
-        size,
-        t: Math.random(),
-        phase: Math.random() * Math.PI * 2,
-      });
-    }
-
-    window.addEventListener('resize', resizeBg);
-    window.addEventListener(
-      'pointermove',
-      (e) => {
-        mouse.x = e.clientX;
-        mouse.y = e.clientY;
-      },
-      { passive: true }
-    );
-
-    function drawBg(now) {
+    function tick() {
       ctx.clearRect(0, 0, w, h);
-
-      // Subtle glowing pixel particles drifting upward
-      for (let i = 0; i < count; i++) {
-        const p = sparks[i];
-        p.x += p.vx;
-        p.y += p.vy;
-        if (p.y < -12) {
-          p.y = h + 12;
-          p.x = Math.random() * w;
+      ctx.font = '12px monospace';
+      for (const c of cols) {
+        c.y += c.speed;
+        if (c.y > h + 20) {
+          c.y = -20;
+          c.t = Math.random();
         }
-        if (p.x < -12) p.x = w + 12;
-        if (p.x > w + 12) p.x = -12;
-
-        const twinkle = 0.28 + 0.42 * (0.5 + 0.5 * Math.sin(now * 0.0018 + p.phase));
-        const col = lerpColor(p.t);
-        const dx = p.x - mouse.x;
-        const dy = p.y - mouse.y;
-        const dist = Math.hypot(dx, dy);
-
-        if (dist < 170) {
-          ctx.beginPath();
-          ctx.moveTo(p.x, p.y);
-          ctx.lineTo(mouse.x, mouse.y);
-          ctx.strokeStyle = `rgba(103, 232, 249, ${(1 - dist / 170) * 0.22})`;
-          ctx.lineWidth = 0.8;
-          ctx.stroke();
-        }
-
-        ctx.save();
-        ctx.globalAlpha = twinkle;
-        ctx.fillStyle = col;
-        roundRect(ctx, p.x - p.size / 2, p.y - p.size / 2, p.size, p.size, 1);
-        ctx.fill();
-        ctx.restore();
+        ctx.fillStyle = lerpColor(c.t);
+        ctx.globalAlpha = 0.22;
+        ctx.fillText(c.glyph, c.x, c.y);
       }
-
-      // Connect nearby floating pixels delicately
-      for (let i = 0; i < count; i++) {
-        for (let j = i + 1; j < count; j++) {
-          const a = sparks[i];
-          const b = sparks[j];
-          const dist = Math.hypot(a.x - b.x, a.y - b.y);
-          if (dist < 115) {
-            ctx.beginPath();
-            ctx.moveTo(a.x, a.y);
-            ctx.lineTo(b.x, b.y);
-            ctx.strokeStyle = `rgba(96, 165, 250, ${(1 - dist / 115) * 0.1})`;
-            ctx.lineWidth = 0.7;
-            ctx.stroke();
-          }
-        }
-      }
-      requestAnimationFrame(drawBg);
+      ctx.globalAlpha = 1;
+      requestAnimationFrame(tick);
     }
-    requestAnimationFrame(drawBg);
+    requestAnimationFrame(tick);
   }
 
-  // ===== 3. Floating Navbar Scroll State & Reading Progress =====
+  // 3. Navbar scroll state & reading progress
   const nav = document.querySelector('.nav');
-  const progressBar = document.getElementById('read-progress');
+  const progress = document.getElementById('read-progress');
   window.addEventListener(
     'scroll',
     () => {
       const y = window.scrollY;
-      if (nav) nav.classList.toggle('scrolled', y > 24);
-      if (progressBar) {
+      if (nav) nav.classList.toggle('scrolled', y > 20);
+      if (progress) {
         const h = document.documentElement.scrollHeight - window.innerHeight;
-        progressBar.style.width = h > 0 ? `${Math.min(100, (y / h) * 100)}%` : '0%';
+        progress.style.width = h > 0 ? `${Math.min(100, (y / h) * 100)}%` : '0%';
       }
     },
     { passive: true }
   );
 
-  // ===== 4. Copy Buttons =====
+  // 4. Copy buttons
   document.querySelectorAll('[data-copy]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const targetId = btn.getAttribute('data-copy');
-      const el = targetId ? document.getElementById(targetId) : null;
-      const text = el ? el.textContent.trim() : btn.getAttribute('data-copy-text') || '';
+      const id = btn.getAttribute('data-copy');
+      const el = id ? document.getElementById(id) : null;
+      const text = el ? el.textContent.trim() : '';
       if (!text) return;
       try {
         await navigator.clipboard.writeText(text);
-        const prev = btn.textContent;
-        btn.textContent = 'Copied ✓';
+        const old = btn.textContent;
+        btn.textContent = '[copied]';
         btn.classList.add('copied');
         setTimeout(() => {
-          btn.textContent = prev;
+          btn.textContent = old;
           btn.classList.remove('copied');
-        }, 1600);
+        }, 1500);
       } catch (_) {
-        btn.textContent = 'Select & copy';
+        btn.textContent = '[select]';
       }
     });
   });
 
-  // ===== 5. Hero Word Rotator =====
-  const rotator = document.getElementById('hero-rotator');
-  if (rotator && !prefersReduced) {
-    const words = ['revision-safe', 'multimodal', 'local-first', 'lightning-fast'];
-    let idx = 0;
-    setInterval(() => {
-      rotator.classList.add('swapping');
-      setTimeout(() => {
-        idx = (idx + 1) % words.length;
-        rotator.textContent = words[idx];
-        rotator.classList.remove('swapping');
-      }, 280);
-    }, 2800);
-  }
-
-  // ===== 6. Installer Tabs =====
+  // 5. Install tabs
   const installTabs = document.querySelectorAll('[data-install-tab]');
-  const installCmdEl = document.getElementById('install-command');
-  const installCommands = {
+  const installCmd = document.getElementById('install-command');
+  const cmds = {
     linux:
       'curl -fsSL https://raw.githubusercontent.com/Thanawatttt/Zyra/main/scripts/install-release.sh | bash',
     windows:
@@ -283,23 +192,76 @@
   };
   installTabs.forEach((tab) => {
     tab.addEventListener('click', () => {
-      const key = tab.getAttribute('data-install-tab');
+      const k = tab.getAttribute('data-install-tab');
       installTabs.forEach((t) => t.classList.toggle('active', t === tab));
-      if (installCmdEl && installCommands[key]) {
-        installCmdEl.textContent = installCommands[key];
-      }
+      if (installCmd && cmds[k]) installCmd.textContent = cmds[k];
     });
   });
 
-  // ===== 7. Interactive TUI Showcase =====
+  // 6. Interactive Hero Terminal Shell
+  const shellForm = document.getElementById('shell-form');
+  const shellInput = document.getElementById('shell-input');
+  const shellOut = document.getElementById('shell-output');
+  const responses = {
+    help: [
+      'Available commands:',
+      '  help      show this command list',
+      '  features  summarize core capabilities',
+      '  setup     how first-time setup works',
+      '  attach    @ picker, /attach, /image info',
+      '  search    brave / searxng / duckduckgo config',
+      '  bench     show key release benchmark numbers',
+      '  modes     list 5 permission modes',
+      '  clear     clear terminal output',
+    ].join('\n'),
+    features:
+      'setup (/setup) · @ file/image attach · background tasks + auto-wakeup · BLAKE3 Hashline edits · Smart Paste · Tree-sitter (11 langs) · LSP rename · MCP stdio · ACP JSON-RPC · SearXNG/DDG/Brave search · SQLite WAL checkpoints',
+    setup:
+      'First launch opens /setup automatically -> enter Base URL + API Key -> Ctrl+F fetch /models -> pick model -> Ctrl+S save (keys stored privately in credentials.env, never config.toml; leave key blank for Ollama).',
+    attach:
+      'Type @ to browse files/dirs off the UI thread, or run /attach <path> and /image <path>. Text files: max 512 KiB (redacted). Images: PNG/JPEG/WebP/GIF max 10 MiB (base64 multimodal).',
+    search:
+      '[web_search]\ntype = "searxng"   # or "duckduckgo" | "brave"\nbase_url = "http://127.0.0.1:8080"',
+    bench:
+      'warm --version: 14.88 ms │ traversal 1k: 5.41 ms │ search miss: 144.22 MiB/s │ Hashline edit: 11.35 µs │ patch: 10.20 µs │ base64 img: 443.26 MiB/s │ sqlite 300: 3.55 ms',
+    modes:
+      'Plan (orange, read-only) │ Ask (grey, prompt) │ Edit (green, auto-edit) │ Auto (blue, allowlist) │ YOLO (red, auto-approve)',
+  };
+
+  function runShellCmd(raw) {
+    const cmd = raw.trim().toLowerCase();
+    if (!shellOut || !cmd) return;
+    if (cmd === 'clear') {
+      shellOut.textContent = '';
+      return;
+    }
+    const reply = responses[cmd] || `unknown command: ${cmd} (try: help)`;
+    shellOut.textContent += (shellOut.textContent ? '\n\n' : '') + `$ ${cmd}\n${reply}`;
+    shellOut.scrollTop = shellOut.scrollHeight;
+  }
+
+  if (shellForm && shellInput) {
+    shellForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      runShellCmd(shellInput.value);
+      shellInput.value = '';
+    });
+  }
+  document.querySelectorAll('[data-run-cmd]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      runShellCmd(btn.getAttribute('data-run-cmd') || '');
+    });
+  });
+
+  // 7. Interactive TUI Demo Tabs + Mode Switch + Spinner
   const tuiTabs = document.querySelectorAll('[data-tui-tab]');
   const tuiPanes = document.querySelectorAll('[data-tui-pane]');
   tuiTabs.forEach((tab) => {
     tab.addEventListener('click', () => {
-      const key = tab.getAttribute('data-tui-tab');
+      const k = tab.getAttribute('data-tui-tab');
       tuiTabs.forEach((t) => t.classList.toggle('active', t === tab));
       tuiPanes.forEach((p) => {
-        const active = p.getAttribute('data-tui-pane') === key;
+        const active = p.getAttribute('data-tui-pane') === k;
         p.classList.remove('active');
         if (active) {
           void p.offsetWidth;
@@ -312,114 +274,44 @@
   const arcEl = document.getElementById('tui-arc');
   if (arcEl && !prefersReduced) {
     const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-    let fi = 0;
+    let i = 0;
     setInterval(() => {
-      fi = (fi + 1) % frames.length;
-      arcEl.textContent = frames[fi];
+      i = (i + 1) % frames.length;
+      arcEl.textContent = frames[i];
     }, 95);
   }
 
   const modeBtns = document.querySelectorAll('[data-mode-color]');
-  const tuiScreen = document.querySelector('.tui-screen');
+  const tuiScreen = document.getElementById('tui-screen');
   modeBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
-      const color = btn.getAttribute('data-mode-color');
+      const col = btn.getAttribute('data-mode-color');
       modeBtns.forEach((b) => b.classList.toggle('active', b === btn));
-      if (tuiScreen && color) tuiScreen.style.setProperty('--mode-color', color);
+      if (tuiScreen && col) tuiScreen.style.setProperty('--mode-color', col);
     });
   });
 
-  const tiltEl = document.getElementById('tui-tilt');
-  if (tiltEl && !prefersReduced) {
-    const section = tiltEl.closest('.preview-section');
-    if (section) {
-      section.addEventListener('pointermove', (e) => {
-        const rect = tiltEl.getBoundingClientRect();
-        const px = (e.clientX - rect.left) / rect.width - 0.5;
-        const py = (e.clientY - rect.top) / rect.height - 0.5;
-        const rx = Math.max(-3.5, Math.min(3.5, -py * 5.5));
-        const ry = Math.max(-4.5, Math.min(4.5, px * 6.5));
-        tiltEl.style.transform = `rotateX(${rx}deg) rotateY(${ry}deg)`;
-      });
-      section.addEventListener('pointerleave', () => {
-        tiltEl.style.transform = 'rotateX(0deg) rotateY(0deg)';
-      });
-    }
-  }
-
-  // ===== 8. Spotlight Bento Cards =====
-  document.querySelectorAll('.card').forEach((card) => {
-    card.addEventListener('pointermove', (e) => {
-      const rect = card.getBoundingClientRect();
-      card.style.setProperty('--mx', `${e.clientX - rect.left}px`);
-      card.style.setProperty('--my', `${e.clientY - rect.top}px`);
-    });
-  });
-
-  // ===== 9. Scroll Reveal, Count-Up Stats & Benchmark Bars =====
-  if ('IntersectionObserver' in window && !prefersReduced) {
-    const revealObs = new IntersectionObserver(
-      (entries) => {
-        entries.forEach((entry) => {
-          if (entry.isIntersecting) {
-            entry.target.classList.add('visible');
-            revealObs.unobserve(entry.target);
-          }
-        });
-      },
-      { threshold: 0.12 }
-    );
-    document.querySelectorAll('.reveal').forEach((el) => revealObs.observe(el));
-
-    const benchPanel = document.getElementById('bench-panel');
-    if (benchPanel) {
-      const benchObs = new IntersectionObserver(
+  // 8. Benchmark Bar Animation & Filters
+  const benchPane = document.getElementById('bench-pane');
+  if (benchPane) {
+    if ('IntersectionObserver' in window && !prefersReduced) {
+      const obs = new IntersectionObserver(
         (entries) => {
-          entries.forEach((entry) => {
-            if (entry.isIntersecting) {
-              benchPanel.classList.add('animated');
-              benchObs.unobserve(benchPanel);
+          entries.forEach((e) => {
+            if (e.isIntersecting) {
+              benchPane.classList.add('animated');
+              obs.unobserve(benchPane);
             }
           });
         },
-        { threshold: 0.2 }
+        { threshold: 0.15 }
       );
-      benchObs.observe(benchPanel);
+      obs.observe(benchPane);
+    } else {
+      benchPane.classList.add('animated');
     }
-
-    const statNums = document.querySelectorAll('[data-count]');
-    if (statNums.length) {
-      const statObs = new IntersectionObserver(
-        (entries) => {
-          entries.forEach((entry) => {
-            if (!entry.isIntersecting) return;
-            const el = entry.target;
-            const target = parseFloat(el.getAttribute('data-count'));
-            const decimals = parseInt(el.getAttribute('data-decimals') || '0', 10);
-            const suffix = el.getAttribute('data-suffix') || '';
-            const start = performance.now();
-            const dur = 1100;
-            function step(now) {
-              const p = Math.min(1, (now - start) / dur);
-              const eased = 1 - Math.pow(1 - p, 3);
-              el.textContent = `${(target * eased).toFixed(decimals)}${suffix}`;
-              if (p < 1) requestAnimationFrame(step);
-            }
-            requestAnimationFrame(step);
-            statObs.unobserve(el);
-          });
-        },
-        { threshold: 0.5 }
-      );
-      statNums.forEach((el) => statObs.observe(el));
-    }
-  } else {
-    document.querySelectorAll('.reveal').forEach((el) => el.classList.add('visible'));
-    const benchPanel = document.getElementById('bench-panel');
-    if (benchPanel) benchPanel.classList.add('animated');
   }
 
-  // ===== 10. Benchmark Filter Tabs =====
   const filterBtns = document.querySelectorAll('[data-bench-filter]');
   const benchRows = document.querySelectorAll('[data-bench-cat]');
   filterBtns.forEach((btn) => {
@@ -432,41 +324,41 @@
     });
   });
 
-  // ===== 11. Docs Live Search & Scroll-Spy =====
-  const searchInput = document.getElementById('docs-search');
-  const searchCount = document.getElementById('search-count');
-  if (searchInput) {
-    const sections = Array.from(document.querySelectorAll('.doc-section'));
-    const navLinks = Array.from(document.querySelectorAll('.sidebar-nav a'));
-    searchInput.addEventListener('input', () => {
-      const q = searchInput.value.trim().toLowerCase();
-      let matches = 0;
-      sections.forEach((sec) => {
+  // 9. Docs Search & Scroll-Spy
+  const search = document.getElementById('docs-search');
+  const countEl = document.getElementById('search-count');
+  if (search) {
+    const secs = Array.from(document.querySelectorAll('.doc-section'));
+    const links = Array.from(document.querySelectorAll('.side-nav a'));
+    search.addEventListener('input', () => {
+      const q = search.value.trim().toLowerCase();
+      let hits = 0;
+      secs.forEach((sec) => {
         const ok = !q || sec.textContent.toLowerCase().includes(q);
         sec.classList.toggle('hidden', !ok);
-        if (ok) matches++;
-        const link = navLinks.find((a) => a.getAttribute('href') === `#${sec.id}`);
-        if (link) link.classList.toggle('hidden', !ok);
+        if (ok) hits++;
+        const l = links.find((a) => a.getAttribute('href') === `#${sec.id}`);
+        if (l) l.classList.toggle('hidden', !ok);
       });
-      if (searchCount) {
-        searchCount.textContent = q ? `${matches} matching section${matches === 1 ? '' : 's'}` : '';
+      if (countEl) {
+        countEl.textContent = q ? `${hits} matching section${hits === 1 ? '' : 's'}` : '';
       }
     });
 
     if ('IntersectionObserver' in window) {
-      const observer = new IntersectionObserver(
+      const obs = new IntersectionObserver(
         (entries) => {
-          entries.forEach((entry) => {
-            if (entry.isIntersecting) {
-              navLinks.forEach((a) => {
-                a.classList.toggle('active', a.getAttribute('href') === `#${entry.target.id}`);
+          entries.forEach((e) => {
+            if (e.isIntersecting) {
+              links.forEach((a) => {
+                a.classList.toggle('active', a.getAttribute('href') === `#${e.target.id}`);
               });
             }
           });
         },
         { rootMargin: '-18% 0px -70% 0px' }
       );
-      sections.forEach((sec) => observer.observe(sec));
+      secs.forEach((s) => obs.observe(s));
     }
   }
 })();
