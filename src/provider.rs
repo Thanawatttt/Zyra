@@ -97,6 +97,104 @@ impl Read for Body<'_> {
     }
 }
 
+pub fn web_search(
+    config: &crate::config::WebSearch,
+    query: &str,
+    limit: usize,
+    cancel: &Cancel,
+) -> anyhow::Result<Value> {
+    use anyhow::{Context, ensure};
+    ensure!(
+        crate::config::valid_env_name(&config.api_key_env),
+        "invalid web search API key variable name"
+    );
+    let key = std::env::var(&config.api_key_env)
+        .ok()
+        .filter(|key| !key.trim().is_empty())
+        .with_context(|| format!("set {} to use web search", config.api_key_env))?;
+    let url = Url::parse("https://api.search.brave.com/res/v1/web/search")?;
+    search_request(url, &key, query, limit, cancel)
+}
+
+fn search_request(
+    mut url: Url,
+    key: &str,
+    query: &str,
+    limit: usize,
+    cancel: &Cancel,
+) -> anyhow::Result<Value> {
+    use anyhow::{Context, ensure};
+    cancel.check()?;
+    let client = Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    url.query_pairs_mut()
+        .append_pair("q", query)
+        .append_pair("count", &limit.to_string())
+        .append_pair("text_decorations", "false");
+    let mut token = header::HeaderValue::from_str(key).context("invalid web search API key")?;
+    token.set_sensitive(true);
+    let request = client
+        .get(url)
+        .header(header::ACCEPT, "application/json")
+        .header("X-Subscription-Token", token);
+    let response = wait(&runtime, cancel, async { request.send().await })?
+        .map_err(|error| error.without_url())
+        .context("web search request failed")?;
+    ensure!(
+        response.status().is_success(),
+        "web search returned HTTP {}",
+        response.status().as_u16()
+    );
+    let body = Body {
+        response,
+        runtime: &runtime,
+        cancel,
+        chunk: Box::new(std::io::empty()),
+    };
+    let mut raw = Vec::new();
+    const MAX_SEARCH_BYTES: u64 = 512 * 1024;
+    body.take(MAX_SEARCH_BYTES + 1).read_to_end(&mut raw)?;
+    ensure!(
+        raw.len() as u64 <= MAX_SEARCH_BYTES,
+        "web search response too large"
+    );
+    let document = serde_json::from_slice(&raw).context("invalid web search response")?;
+    Ok(json!({"query": query, "results": web_results(&document, limit)}))
+}
+
+fn web_results(document: &Value, limit: usize) -> Vec<Value> {
+    use crate::workspace::preview;
+    document["web"]["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|result| {
+            let link = result["url"].as_str()?;
+            let url = Url::parse(link).ok()?;
+            let title = result["title"].as_str()?.trim();
+            if title.is_empty()
+                || link.len() > 2048
+                || !matches!(url.scheme(), "http" | "https")
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return None;
+            }
+            Some(json!({
+                "title": preview(title, 250),
+                "url": url.as_str(),
+                "snippet": preview(result["description"].as_str().unwrap_or_default(), 800),
+            }))
+        })
+        .take(limit)
+        .collect()
+}
+
 impl Backend {
     pub fn new(provider: &Provider, retry: &Retry) -> anyhow::Result<Self> {
         let mut endpoint =
@@ -801,6 +899,61 @@ fn parse_stream(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn web_search_encodes_the_query_and_returns_safe_source_links() {
+        use super::*;
+        use std::{io::Write, net::TcpListener};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!(
+            "http://{}/res/v1/web/search",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let server =
+            thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut lines = BufReader::new(&stream).lines();
+                let request = lines.next().unwrap().unwrap();
+                assert!(request.starts_with("GET /res/v1/web/search?q=rust+%26+windows&count=1"));
+                assert!(
+                    lines
+                        .map_while(std::result::Result::ok)
+                        .take_while(|line| !line.is_empty())
+                        .any(|line| line
+                            .eq_ignore_ascii_case("x-subscription-token: local-fixture-key"))
+                );
+                let body = json!({"web":{"results":[
+                {"title":"Invalid","url":"file:///tmp/test"},
+                {"title":"Rust","url":"https://rust-lang.org/","description":"Rust documentation"},
+                {"title":"Extra","url":"https://example.com/"}
+            ]}}).to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+        let result = search_request(
+            url,
+            "local-fixture-key",
+            "rust & windows",
+            1,
+            &Cancel::default(),
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            result,
+            json!({"query":"rust & windows","results":[
+                {"title":"Rust","url":"https://rust-lang.org/","snippet":"Rust documentation"}
+            ]})
+        );
+    }
     use super::*;
 
     #[test]

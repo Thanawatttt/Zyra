@@ -28,7 +28,7 @@ fn pseudo_terminal_renders_and_restores_after_resize() {
                 &mut master,
                 &mut slave,
                 std::ptr::null_mut(),
-                std::ptr::null(),
+                std::ptr::null_mut(),
                 std::ptr::addr_of_mut!(initial),
             )
         },

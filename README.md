@@ -9,7 +9,7 @@
 [![Rust 1.88+](https://img.shields.io/badge/Rust-1.88%2B-orange)](https://www.rust-lang.org/)
 [![MIT license](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
-[Download](#download-for-windows) · [Configure](#connect-a-model) · [Skills](#install-and-run-a-skill) · [MCP](#connect-an-mcp-server) · [Build from source](#build-from-source)
+[Download](#download-for-windows) · [Configure](#connect-a-model) · [Skills](#install-and-run-a-skill) · [MCP](#connect-an-mcp-server) · [Web search](#enable-web-search) · [Build from source](#build-from-source)
 
 </div>
 
@@ -61,6 +61,7 @@ Zyra supports `openai-compatible`, `openai-responses`, and `anthropic` endpoints
 | **Smart Paste** | Collapse large pastes into inline previews. Expand, edit, or copy them, including pastes received through Windows ConPTY, SSH, and tmux. |
 | **Model and task controls** | Switch models and reasoning levels, track activity and tool results, and keep a task pane open while working. |
 | **Integrations** | Run reusable Markdown skills, call tools on configured stdio MCP servers, or run Zyra as a stdio ACP server. |
+| **Web search and questions** | Let the agent look up sources and ask for an answer in the terminal when it needs a decision. |
 
 ### Permission modes
 
@@ -121,7 +122,7 @@ File: src/lib.rs (Edited)
 + 12:4c83 | let timeout = 30;
 ```
 
-Removed rows use the original file's anchors and added rows use the updated file's anchors. Press `Ctrl+O` to expand the edit card or use `/diff <checkpoint-id>` to reopen the diff. Large changes show a bounded preview. The *Ask* approval dialog also shows proposed edits in Hashline format.
+Removed rows use the original file's anchors and added rows use the updated file's anchors. Press `Ctrl+O` to expand the card and reveal its checkpoint command. Use `/diff` for the latest applied checkpoint or `/diff <checkpoint-id>` to reopen a specific change. Large changes show a bounded preview. The *Ask* approval dialog also shows proposed edits in Hashline format.
 
 ## Install and run a skill
 
@@ -141,6 +142,21 @@ and line numbers. Summarize verification gaps.
 - `/skills` lists installed skills and their paths.
 - `/skill review` previews the instructions.
 - `/skill run review Check the latest changes` sends the instructions and task to the model in the active session, using the current permission mode.
+
+## Enable web search
+
+Add this section to your Zyra configuration, set `BRAVE_SEARCH_API_KEY` in your environment, and restart Zyra. Get a key from the [Brave Search API](https://brave.com/search/api/).
+
+```toml
+[web_search]
+api_key_env = "BRAVE_SEARCH_API_KEY"
+```
+
+Ask Zyra to search the web for a topic and cite its sources. Zyra sends the search query to Brave and returns result titles, URLs, and snippets to the model. Leave the section out to keep web search disabled.
+
+## Answer an agent question
+
+When the agent needs a decision, Zyra opens an **Agent question** dialog without replacing your draft. Type or paste your response, then press `Enter` to resume the turn with your answer. Use `Shift+Enter` or `Ctrl+J` for a new line, `Esc` to skip, or `Ctrl+C` to cancel the turn. In headless and ACP sessions, the tool reports that an interactive answer is unavailable.
 
 ## Connect an MCP server
 

@@ -1,5 +1,5 @@
 use crate::{
-    agent::{COMMANDS, ConfigForm, Event, ModelInfo, Request},
+    agent::{COMMANDS, ConfigForm, Event, MAX_ANSWER_BYTES, ModelInfo, Request},
     config::PasteConfig,
     paste::{
         PasteAccumulator, PersistedPaste, Segment, SegmentedBuffer, format_count, format_size,
@@ -212,6 +212,29 @@ pub struct ExitSummary {
     pub output_tokens: i64,
 }
 
+struct QuestionBox {
+    prompt: String,
+    reply: Sender<Option<String>>,
+    input: SegmentedBuffer,
+    scroll: usize,
+    max_scroll: std::cell::Cell<usize>,
+    overflow: bool,
+}
+
+impl QuestionBox {
+    fn insert(&mut self, text: &str) {
+        let used = self
+            .input
+            .expand_for_model()
+            .map_or(0, |answer| answer.len());
+        let safe = sanitize(text);
+        self.overflow = safe.len() > MAX_ANSWER_BYTES.saturating_sub(used);
+        if !self.overflow {
+            self.input.insert_text(&safe);
+        }
+    }
+}
+
 struct State {
     buf: SegmentedBuffer,
     session_id: String,
@@ -242,6 +265,7 @@ struct State {
     anim_tick: usize,
     approval: Option<String>,
     approval_scroll: usize,
+    question: Option<QuestionBox>,
     sessions: Option<Vec<Session>>,
     selection: usize,
     queue: VecDeque<String>,
@@ -292,6 +316,7 @@ impl Default for State {
             anim_tick: 0,
             approval: None,
             approval_scroll: 0,
+            question: None,
             sessions: None,
             selection: 0,
             queue: VecDeque::new(),
@@ -428,6 +453,7 @@ impl State {
                 self.busy = None;
                 self.busy_started = None;
                 self.approval = None;
+                self.question = None;
                 self.stream.clear();
                 if self.status != "Needs attention" {
                     self.status = "Ready".into();
@@ -439,6 +465,17 @@ impl State {
             Event::Approval(text) => {
                 self.approval_scroll = 0;
                 self.approval = Some(text);
+            }
+            Event::Question { prompt, reply } => {
+                self.question = Some(QuestionBox {
+                    prompt,
+                    reply,
+                    input: SegmentedBuffer::default(),
+                    scroll: 0,
+                    max_scroll: std::cell::Cell::new(0),
+                    overflow: false,
+                });
+                self.status = "Waiting for your answer".into();
             }
             Event::Sessions(sessions) => {
                 self.sessions = Some(sessions);
@@ -708,6 +745,12 @@ impl State {
                         }
                     }
                     event::Event::Resize(..) => self.dirty = true,
+                    event::Event::Paste(text) => {
+                        if let Some(question) = &mut self.question {
+                            question.insert(&text);
+                            self.dirty = true;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -770,6 +813,52 @@ impl State {
         self.dirty = true;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if let Some(question) = &mut self.question {
+            match key.code {
+                KeyCode::Esc => {
+                    let _ = question.reply.send(None);
+                    self.question = None;
+                }
+                KeyCode::Char('c') if ctrl => {
+                    if let Some(cancel) = &self.busy {
+                        cancel.set();
+                    }
+                    self.question = None;
+                }
+                KeyCode::Enter if shift => question.insert("\n"),
+                KeyCode::Char('j') if ctrl => question.insert("\n"),
+                KeyCode::Enter => {
+                    if !question.overflow
+                        && let Ok(answer) = question.input.expand_for_model()
+                        && !answer.trim().is_empty()
+                    {
+                        let _ = question.reply.send(Some(answer));
+                        self.question = None;
+                    }
+                }
+                KeyCode::PageUp => question.scroll = question.scroll.saturating_sub(3),
+                KeyCode::PageDown => {
+                    question.scroll = (question.scroll + 3).min(question.max_scroll.get())
+                }
+                KeyCode::Left => question.input.move_left(),
+                KeyCode::Right => question.input.move_right(),
+                KeyCode::Home => question.input.home(),
+                KeyCode::End => question.input.end(),
+                KeyCode::Backspace => {
+                    question.input.delete_back();
+                    question.overflow = false;
+                }
+                KeyCode::Delete => {
+                    question.input.delete_forward();
+                    question.overflow = false;
+                }
+                KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                    question.insert(&ch.to_string());
+                }
+                _ => {}
+            }
+            return true;
+        }
         if let Some(picker) = &mut self.picker {
             match picker {
                 PickerModal::Models {
@@ -1414,6 +1503,7 @@ pub fn run(
                     batch.push(event::read()?);
                 }
                 let modal_open = state.approval.is_some()
+                    || state.question.is_some()
                     || state.sessions.is_some()
                     || state.paste_preview.is_some()
                     || state.large_paste.is_some()
@@ -1461,7 +1551,10 @@ pub fn run(
 }
 
 fn format_k(tokens: usize) -> String {
-    if tokens >= 1000 {
+    if tokens >= 1_000_000 {
+        let millions = format!("{:.1}", tokens as f64 / 1_000_000.0);
+        format!("{}M", millions.trim_end_matches(".0"))
+    } else if tokens >= 1000 {
         format!("{:.1}k", tokens as f64 / 1000.0)
     } else {
         tokens.to_string()
@@ -1519,12 +1612,33 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+fn fit_text(text: &str, width: usize, ascii: bool) -> String {
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let suffix = if ascii { &"..."[..width.min(3)] } else { "…" };
+    let mut remaining = width.saturating_sub(suffix.width());
+    let mut out = String::new();
+    for grapheme in text.graphemes(true) {
+        let Some(next) = remaining.checked_sub(grapheme.width()) else {
+            break;
+        };
+        out.push_str(grapheme);
+        remaining = next;
+    }
+    out.push_str(suffix);
+    out
+}
+
 fn hashlines(text: &str, width: usize, compact: bool, theme: Theme) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut shown = [0; 2];
     let mut omitted = 0;
     for row in text.lines() {
-        let style = if row.starts_with("File: ") {
+        if let Some(header) = row.strip_prefix("File: ") {
             if omitted > 0 {
                 lines.push(Line::styled(
                     format!("  {omitted} more changed lines"),
@@ -1533,8 +1647,33 @@ fn hashlines(text: &str, width: usize, compact: bool, theme: Theme) -> Vec<Line<
             }
             shown = [0; 2];
             omitted = 0;
-            Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD)
-        } else if row.starts_with("+ ") || row.starts_with("- ") {
+            let (path, action) = header
+                .rsplit_once(" (")
+                .and_then(|(path, action)| Some((path, action.strip_suffix(')')?)))
+                .unwrap_or((header, ""));
+            let action = format!("  {}", sanitize(action));
+            let path = sanitize(path);
+            let mut parts = wrap(&path, width);
+            let last = parts.pop().unwrap_or_default();
+            let path_style = Style::default().add_modifier(Modifier::BOLD);
+            lines.extend(parts.into_iter().map(|part| Line::styled(part, path_style)));
+            if last.width() + action.width() <= width {
+                lines.push(Line::from(vec![
+                    Span::styled(last, path_style),
+                    Span::styled(action, Style::default().fg(theme.muted)),
+                ]));
+            } else {
+                lines.push(Line::styled(last, path_style));
+                lines.push(Line::styled(
+                    fit_text(action.trim_start(), width, theme.ascii),
+                    Style::default().fg(theme.muted),
+                ));
+            }
+        } else if let Some((anchor, source)) = row
+            .get(2..)
+            .filter(|_| row.starts_with("+ ") || row.starts_with("- "))
+            .and_then(|row| row.split_once(" | "))
+        {
             let added = row.starts_with('+');
             let count = &mut shown[usize::from(added)];
             if compact && *count >= 2 {
@@ -1542,15 +1681,40 @@ fn hashlines(text: &str, width: usize, compact: bool, theme: Theme) -> Vec<Line<
                 continue;
             }
             *count += 1;
-            Style::default().fg(if added { theme.green } else { theme.red })
+            let marker = if added { "+ " } else { "- " };
+            let sign = Style::default()
+                .fg(if added { theme.green } else { theme.red })
+                .add_modifier(Modifier::BOLD);
+            let anchor = format!("{} | ", sanitize(anchor));
+            let indent = marker.width() + anchor.width();
+            let available = width.saturating_sub(indent);
+            let source = sanitize(source);
+            if available < 4 {
+                lines.extend(
+                    wrap(&format!("{marker}{anchor}{source}"), width)
+                        .into_iter()
+                        .map(|part| Line::styled(part, sign)),
+                );
+                continue;
+            }
+            let mut code = if compact {
+                vec![fit_text(&source, available, theme.ascii)].into_iter()
+            } else {
+                wrap(&source, available).into_iter()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(marker, sign),
+                Span::styled(anchor, Style::default().fg(theme.muted)),
+                Span::raw(code.next().unwrap_or_default()),
+            ]));
+            lines.extend(code.map(|part| Line::raw(format!("{}{part}", " ".repeat(indent)))));
         } else {
-            Style::default().fg(theme.muted)
-        };
-        lines.extend(
-            wrap(&sanitize(row), width)
-                .into_iter()
-                .map(|part| Line::styled(part, style)),
-        );
+            lines.extend(
+                wrap(&sanitize(row), width)
+                    .into_iter()
+                    .map(|part| Line::styled(part, Style::default().fg(theme.muted))),
+            );
+        }
     }
     if omitted > 0 {
         lines.push(Line::styled(
@@ -1559,6 +1723,127 @@ fn hashlines(text: &str, width: usize, compact: bool, theme: Theme) -> Vec<Line<
         ));
     }
     lines
+}
+
+fn footer_line(state: &State, width: usize, theme: Theme) -> Line<'static> {
+    let mode = ["Plan", "Ask", "Edit", "Auto", "YOLO"][state.mode.min(4)];
+    let muted = Style::default().fg(theme.muted);
+    let mut spans = vec![Span::styled(
+        format!(" {mode}"),
+        Style::default()
+            .fg(if state.mode == 1 {
+                theme.muted
+            } else {
+                theme.mode_color(state.mode)
+            })
+            .add_modifier(Modifier::BOLD),
+    )];
+    let mut used = mode.width() + 1;
+    let mut add = |text: String, style: Style| {
+        let separator = if theme.ascii { " | " } else { " · " };
+        let segment_width = separator.width() + text.width();
+        if !text.is_empty() && segment_width <= width.saturating_sub(used) {
+            spans.push(Span::styled(separator, muted));
+            spans.push(Span::styled(text, style));
+            used += segment_width;
+        }
+    };
+    let context = state
+        .context_used
+        .saturating_add(state.buf.estimated_tokens());
+    let pct = context
+        .saturating_mul(100)
+        .checked_div(state.context_window)
+        .unwrap_or(0);
+    let context_style = if pct >= 90 {
+        Style::default().fg(theme.red)
+    } else if pct >= 75 {
+        Style::default().fg(theme.amber)
+    } else {
+        muted
+    };
+    let model = fit_text(
+        &sanitize(&state.model).replace('\n', " "),
+        (width / 4).clamp(8, 32),
+        theme.ascii,
+    );
+    let context_text = if state.context_window == 0 {
+        String::new()
+    } else if width >= 80 || pct >= 75 {
+        format!(
+            "{}/{} ({pct}%)",
+            format_k(context),
+            format_k(state.context_window)
+        )
+    } else {
+        format!("{}/{}", format_k(context), format_k(state.context_window))
+    };
+    let paste = if state.buf.pastes().is_empty() {
+        String::new()
+    } else {
+        let total = state.buf.estimated_tokens();
+        let available = state.available_context();
+        if total > available {
+            format!(
+                "Paste {} > {}",
+                format_count(total),
+                format_count(available)
+            )
+        } else {
+            format!("Paste ~{} tok", format_count(total))
+        }
+    };
+    let paste_style = if state.buf.estimated_tokens() > state.available_context() {
+        Style::default().fg(theme.amber)
+    } else {
+        muted
+    };
+    let scroll = if state.scroll > 0 {
+        format!("{}{}", if theme.ascii { "Up " } else { "↑" }, state.scroll)
+    } else {
+        String::new()
+    };
+    let thinking = if !state.thinking.is_empty() && state.thinking != "default" {
+        format!("think:{}", sanitize(&state.thinking))
+    } else {
+        String::new()
+    };
+    let status = if state.busy.is_none() && state.status != "Ready" {
+        fit_text(
+            &sanitize(&state.status).replace('\n', " "),
+            width / 3,
+            theme.ascii,
+        )
+    } else {
+        String::new()
+    };
+    for (text, style) in [
+        (model, muted),
+        (context_text, context_style),
+        (scroll, muted),
+        (paste, paste_style),
+        (status, muted),
+        (thinking, muted),
+    ] {
+        add(text, style);
+    }
+    if state.busy.is_none() {
+        let details = if state.details {
+            "Ctrl+O collapse"
+        } else {
+            "Ctrl+O details"
+        };
+        let full = format!("Ctrl+P commands   {details}   Ctrl+T session");
+        let choices = [full.as_str(), details, "Ctrl+O"];
+        if let Some(hint) = choices
+            .into_iter()
+            .find(|hint| hint.width() + 3 <= width.saturating_sub(used))
+        {
+            spans.push(Span::raw(" ".repeat(width - used - hint.width() - 1)));
+            spans.push(Span::styled(hint.to_owned(), muted));
+        }
+    }
+    Line::from(spans)
 }
 
 fn palette(text: &str) -> Vec<(&'static str, &'static str)> {
@@ -1745,28 +2030,39 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
                     latest_edit = result["files"][0]["path"].as_str().map(str::to_owned);
                 }
                 let mut lines = hashlines(hashline, width.saturating_sub(3), !state.details, theme);
-                let checkpoint = result["checkpoint"].as_str().unwrap_or_default();
-                let hint = if state.details { "collapse" } else { "expand" };
-                for line in wrap(
-                    &format!("/diff {} · Ctrl+O {hint}", sanitize(checkpoint)),
-                    width.saturating_sub(3),
-                ) {
-                    lines.push(Line::styled(line, Style::default().fg(theme.muted)));
+                if files > 1 || lines.is_empty() {
+                    lines.insert(
+                        0,
+                        Line::styled(
+                            format!("{files} files changed"),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                    );
                 }
-                for line in &mut lines {
-                    line.spans.insert(0, Span::raw("   "));
+                if state.details
+                    && let Some(checkpoint) = result["checkpoint"].as_str()
+                {
+                    lines.extend(
+                        wrap(
+                            &format!("/diff {}", sanitize(checkpoint)),
+                            width.saturating_sub(3),
+                        )
+                        .into_iter()
+                        .map(|text| Line::styled(text, Style::default().fg(theme.muted))),
+                    );
+                }
+                for (index, line) in lines.iter_mut().enumerate() {
+                    let prefix = if index == 0 {
+                        Span::styled(
+                            if theme.ascii { " * " } else { " ✓ " },
+                            Style::default().fg(theme.green),
+                        )
+                    } else {
+                        Span::raw("   ")
+                    };
+                    line.spans.insert(0, prefix);
                 }
                 visible.extend(lines.into_iter().rev());
-                visible.push(Line::from(vec![
-                    Span::styled(format!(" {dot} "), Style::default().fg(dot_color)),
-                    Span::styled(
-                        format!(
-                            "{tool_name} · {files} {}",
-                            if files == 1 { "file" } else { "files" }
-                        ),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    ),
-                ]));
                 visible.push(Line::default());
                 continue;
             }
@@ -1802,7 +2098,12 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
             visible.push(Line::from(vec![
                 Span::styled(format!(" {dot} "), Style::default().fg(dot_color)),
                 Span::styled(
-                    tool_name.to_owned(),
+                    match tool_name {
+                        "web_search" => "Web search",
+                        "ask_user" => "Question",
+                        name => name,
+                    }
+                    .to_owned(),
                     Style::default()
                         .fg(if failed { theme.amber } else { Color::Reset })
                         .add_modifier(Modifier::BOLD),
@@ -2064,11 +2365,7 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
         .border_type(BorderType::Plain)
         .border_style(Style::default().fg(border_color));
     let display_lines: Vec<Line<'static>> = if state.buf.is_empty() {
-        let hint = if area.width < 52 {
-            "Ask Zyra or type /…"
-        } else {
-            "Ask Zyra anything, paste code, or type / for commands…"
-        };
+        let hint = "Ask Zyra or type / for commands";
         vec![Line::from(vec![
             Span::styled(
                 format!(" {gutter_glyph}"),
@@ -2103,6 +2400,7 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
     frame.render_widget(Paragraph::new(display_lines).block(block), input);
     if rows > 0
         && state.approval.is_none()
+        && state.question.is_none()
         && state.sessions.is_none()
         && state.paste_preview.is_none()
         && state.large_paste.is_none()
@@ -2113,97 +2411,8 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
             input.y + 1 + ((row - first) as u16).min(input.height.saturating_sub(3)),
         ));
     }
-    let mode = ["Plan", "Ask", "Edit", "Auto", "YOLO"][state.mode.min(4)];
-    let status_text = sanitize(&state.status);
-    let paste_tok = if !state.buf.pastes().is_empty() {
-        let total = state.buf.estimated_tokens();
-        let avail = state.available_context();
-        if total > avail {
-            format!(
-                " · ⚠ ~{} tok > {}",
-                format_count(total),
-                format_count(avail)
-            )
-        } else {
-            format!(" · ~{} tok", format_count(total))
-        }
-    } else {
-        String::new()
-    };
-    let ctx_used = state
-        .context_used
-        .saturating_add(state.buf.estimated_tokens());
-    let ctx_pct = ctx_used
-        .saturating_mul(100)
-        .checked_div(state.context_window)
-        .unwrap_or(0)
-        .min(999);
-    let ctx_tag = if state.context_window > 0 {
-        format!(
-            " · {}/{} ({ctx_pct}%)",
-            format_k(ctx_used),
-            format_k(state.context_window)
-        )
-    } else {
-        String::new()
-    };
-    let scroll_tag = if state.scroll > 0 {
-        format!(" · ↑{}", state.scroll)
-    } else {
-        String::new()
-    };
-    let thinking_tag = if state.thinking != "default" && !state.thinking.is_empty() {
-        format!(" · think:{}", sanitize(&state.thinking))
-    } else {
-        String::new()
-    };
-    let mode_color = theme.mode_color(state.mode);
-    let mode_fg = if state.mode == 1 {
-        theme.muted
-    } else {
-        mode_color
-    };
-    let prefix_model = if area.width < 55 {
-        " ".to_owned()
-    } else {
-        format!(" {} · ", sanitize(&state.model))
-    };
-    let suffix_status = if area.width < 55 || state.busy.is_some() {
-        format!("{ctx_tag}{scroll_tag}{thinking_tag}{paste_tok}")
-    } else {
-        format!("{ctx_tag}{scroll_tag}{thinking_tag}{paste_tok} · {status_text}")
-    };
-    let ctx_warn = ctx_pct >= 90;
-    let ctx_amber = ctx_pct >= 75 || paste_tok.contains('⚠');
-    let left_len = prefix_model.width() + mode.width() + suffix_status.width();
-    let right_hint = if area.width >= 82 && state.busy.is_none() {
-        "Ctrl+P commands · Ctrl+O details · Ctrl+T session "
-    } else if area.width >= 60 && state.busy.is_none() {
-        "Ctrl+P · Ctrl+O · Ctrl+T "
-    } else {
-        ""
-    };
-    let pad = usize::from(status.width).saturating_sub(left_len + right_hint.width());
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(prefix_model, Style::default().fg(theme.muted)),
-            Span::styled(
-                mode,
-                Style::default().fg(mode_fg).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                suffix_status,
-                Style::default().fg(if ctx_warn {
-                    theme.red
-                } else if ctx_amber {
-                    theme.amber
-                } else {
-                    theme.muted
-                }),
-            ),
-            Span::raw(" ".repeat(pad)),
-            Span::styled(right_hint, Style::default().fg(theme.border_dim)),
-        ])),
+        Paragraph::new(footer_line(state, usize::from(status.width), theme)),
         status,
     );
     if state.palette {
@@ -2619,6 +2828,101 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
             }
         }
     }
+    if let Some(question) = &state.question {
+        draw_question(frame, area, question, &state.paste_cfg, theme);
+    }
+}
+
+fn draw_question(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    question: &QuestionBox,
+    paste: &PasteConfig,
+    theme: Theme,
+) {
+    let popup = center(area, 68, 16);
+    let block = Block::default()
+        .title(" Agent question ")
+        .borders(Borders::ALL)
+        .border_type(theme.border())
+        .border_style(Style::default().fg(theme.purple));
+    let inner = block.inner(popup);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    let [prompt, input, footer] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length((inner.height / 2).clamp(1, 5)),
+        Constraint::Length(u16::from(inner.height >= 4)),
+    ])
+    .areas(inner);
+    let prompt_lines = wrap(&sanitize(&question.prompt), usize::from(prompt.width));
+    let max_scroll = prompt_lines
+        .len()
+        .saturating_sub(usize::from(prompt.height));
+    question.max_scroll.set(max_scroll);
+    let lines: Vec<_> = prompt_lines
+        .into_iter()
+        .skip(question.scroll.min(max_scroll))
+        .take(usize::from(prompt.height))
+        .map(Line::raw)
+        .collect();
+    frame.render_widget(Paragraph::new(lines), prompt);
+    let input_area = if input.height >= 3 && input.width >= 8 {
+        let border = Block::default()
+            .title(" Your answer ")
+            .borders(Borders::ALL)
+            .border_type(theme.border())
+            .border_style(Style::default().fg(theme.border_dim));
+        let content = border.inner(input);
+        frame.render_widget(border, input);
+        content
+    } else {
+        input
+    };
+    if input_area.width > 0 && input_area.height > 0 {
+        let (mut lines, (row, col)) = render_composer(
+            &question.input,
+            paste,
+            usize::from(input_area.width),
+            true,
+            theme,
+        );
+        if question.input.is_empty() {
+            lines = vec![Line::styled(
+                fit_text(
+                    "Type your answer",
+                    usize::from(input_area.width),
+                    theme.ascii,
+                ),
+                Style::default().fg(theme.muted),
+            )];
+        }
+        let first = row.saturating_sub(usize::from(input_area.height).saturating_sub(1));
+        let visible: Vec<_> = lines
+            .into_iter()
+            .skip(first)
+            .take(usize::from(input_area.height))
+            .collect();
+        frame.render_widget(Paragraph::new(visible), input_area);
+        frame.set_cursor_position((
+            input_area.x + (col as u16).min(input_area.width - 1),
+            input_area.y + (row - first) as u16,
+        ));
+    }
+    let hint = if question.overflow {
+        "Answer limit: 8,000 bytes"
+    } else if max_scroll > 0 && footer.width >= 45 {
+        "Enter send · Esc skip · PgUp/PgDn question"
+    } else {
+        "Enter send · Esc skip"
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            fit_text(hint, usize::from(footer.width), theme.ascii),
+            Style::default().fg(theme.muted),
+        )),
+        footer,
+    );
 }
 
 fn highlight_code_spans(line: &str, theme: Theme) -> Vec<Span<'static>> {
@@ -2979,6 +3283,24 @@ fn tool_label(value: Option<&serde_json::Value>) -> String {
     if let Some(id) = v["checkpoint"].as_str() {
         return format!("Checkpoint {} · /diff {}", preview(id, 8), id);
     }
+    if let Some(results) = v["results"].as_array()
+        && v["query"].is_string()
+    {
+        let mut summary = format!("{} search results", results.len());
+        for title in results
+            .iter()
+            .take(3)
+            .filter_map(|result| result["title"].as_str())
+        {
+            summary.push('\n');
+            summary.push_str(preview(title, 100));
+        }
+        return summary;
+    }
+    if let Some(question) = v["question"].as_str() {
+        let answer = v["answer"].as_str().unwrap_or("Skipped");
+        return format!("{}\nYou: {}", preview(question, 200), preview(answer, 200));
+    }
     if let Some(server) = v["server"].as_str() {
         if let Some(tool) = v["tool"].as_str() {
             return format!("{server}/{tool} · result available · Ctrl+O");
@@ -3074,7 +3396,7 @@ mod tests {
 
     #[test]
     fn renders_edit_paths_and_colored_hashlines_in_the_transcript() {
-        let mut terminal = Terminal::new(TestBackend::new(80, 18)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(58, 18)).unwrap();
         let mut state = State::default();
         let theme = Theme::load();
         state.message(Message::tool(
@@ -3089,7 +3411,9 @@ mod tests {
         terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
         let buffer = terminal.backend().buffer();
         let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
-        assert!(text.contains("src/lib.rs"));
+        assert!(text.contains("src/lib.rs  Edited"));
+        assert!(!text.contains("File:"));
+        assert!(!text.contains("checkpoint-1"));
         assert!(text.contains("- 12:9f21 | old line"));
         assert!(text.contains("+ 12:4c83 | new line"));
         assert!(
@@ -3104,6 +3428,106 @@ mod tests {
                 .iter()
                 .any(|cell| cell.symbol() == "-" && cell.fg == theme.red)
         );
+        state.details = true;
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let expanded: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(expanded.contains("/diff checkpoint-1"));
+    }
+
+    #[test]
+    fn footer_fits_mobile_widths_and_keeps_shortcuts_separate() {
+        let state = State {
+            model: "deepseek-flash".into(),
+            mode: 4,
+            context_window: 1_000_000,
+            context_used: 1_800,
+            status: "Ready".into(),
+            ..State::default()
+        };
+        let theme = Theme {
+            ascii: false,
+            ..Theme::load()
+        };
+        for width in [24, 40, 58, 80, 120] {
+            let footer = footer_line(&state, width, theme);
+            assert!(footer.width() <= width);
+            let text = footer.to_string();
+            assert!(text.starts_with(" YOLO"));
+            assert!(!text.contains("Ready"));
+            if width >= 58 {
+                assert!(text.contains("deepseek-flash · 1.8k/1M"));
+                assert!(text.contains("   Ctrl+O") || text.contains("   Ctrl+P"));
+            }
+        }
+    }
+
+    #[test]
+    fn question_modal_renders_and_sends_an_answer_or_skip() {
+        let (requests, _inbox) = std::sync::mpsc::channel();
+        let (approvals, _approval) = std::sync::mpsc::channel();
+        let mut terminal = Terminal::new(TestBackend::new(46, 17)).unwrap();
+        let mut state = State::default();
+        state.buf.insert_text("Keep this draft");
+        let theme = Theme::load();
+        let (reply, response) = std::sync::mpsc::channel();
+        state.event(
+            Event::Question {
+                prompt: "Which platform?".into(),
+                reply,
+            },
+            &requests,
+        );
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(rendered.contains("Which platform?"));
+        assert!(rendered.contains("Your answer"));
+        state.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &requests,
+            &approvals,
+        );
+        assert!(response.try_recv().is_err());
+        state.handle_batch(
+            vec![event::Event::Paste("Windows x64".into())],
+            true,
+            &requests,
+            &approvals,
+        );
+        state.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &requests,
+            &approvals,
+        );
+        assert_eq!(response.try_recv().unwrap().as_deref(), Some("Windows x64"));
+        assert!(state.question.is_none());
+        assert_eq!(state.buf.expand_for_model().unwrap(), "Keep this draft");
+
+        let (reply, response) = std::sync::mpsc::channel();
+        state.event(
+            Event::Question {
+                prompt: "Another detail?".into(),
+                reply,
+            },
+            &requests,
+        );
+        state.key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &requests,
+            &approvals,
+        );
+        assert_eq!(response.try_recv().unwrap(), None);
     }
 
     #[test]
@@ -3426,6 +3850,6 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(scrolled.contains("↑3"));
+        assert!(scrolled.contains("↑3") || scrolled.contains("Up 3"));
     }
 }

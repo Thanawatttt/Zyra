@@ -114,7 +114,7 @@ fn command(root: &Path, config: &Path, data: &Path) -> Command {
 }
 
 #[test]
-fn run_skill_sends_instructions_with_the_user_task() {
+fn skill_prompt_resumes_after_the_user_answers_an_agent_question() {
     use std::sync::mpsc;
     use zyra::{
         agent::{self, Event, Launch, Request},
@@ -139,15 +139,31 @@ fn run_skill_sends_instructions_with_the_user_task() {
     let server = thread::spawn(move || {
         serve(
             listener,
-            |_, request, connection| {
-                let content = request["messages"].as_array().unwrap().last().unwrap()["content"]
-                    .as_str()
-                    .unwrap();
-                assert!(content.contains("Review this change"));
-                assert!(content.contains("Check error paths first."));
-                complete(connection, "Review complete.", &[]);
+            |step, request, connection| {
+                let last = request["messages"].as_array().unwrap().last().unwrap();
+                let content = last["content"].as_str().unwrap();
+                if step == 0 {
+                    assert!(content.contains("Review this change"));
+                    assert!(content.contains("Check error paths first."));
+                    complete(
+                        connection,
+                        "",
+                        &[call(
+                            "question-1",
+                            "ask_user",
+                            json!({
+                                "question": "Which platform should I check?"
+                            }),
+                        )],
+                    );
+                } else {
+                    assert_eq!(last["tool_call_id"], "question-1");
+                    let result: Value = serde_json::from_str(content).unwrap();
+                    assert_eq!(result["answer"], "Windows x64");
+                    complete(connection, "Review complete.", &[]);
+                }
             },
-            1,
+            2,
         );
     });
     let (request, inbox) = mpsc::channel();
@@ -180,6 +196,10 @@ fn run_skill_sends_instructions_with_the_user_task() {
                 displayed = true;
             }
             Event::Error(error) => panic!("{error}"),
+            Event::Question { prompt, reply } => {
+                assert_eq!(prompt, "Which platform should I check?");
+                reply.send(Some("Windows x64".into())).unwrap();
+            }
             Event::Done => break,
             _ => {}
         }
