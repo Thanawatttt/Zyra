@@ -116,7 +116,7 @@ Set `NO_COLOR=1` to disable ANSI colors or `ZYRA_ASCII=1` for ASCII borders and 
 
 ### Review file edits
 
-Tool cards summarize the command run by `execute` or `verify`, and the query or file scope used by `explore`. Press `Ctrl+O` for full details and the `/output` command for archived output. While the agent works, the composer border shows the latest short progress update or the active tool. Each update replaces the previous one and stays out of the conversation history.
+Tool cards summarize the command run by `execute` or `verify`, and the query or file scope used by `explore`. Press `Ctrl+O` for full details and the `/output` command for archived output. Animated dots above the composer accompany the latest progress update or active tool. Each update replaces the previous one and stays out of the conversation history.
 
 Zyra shows the file path and a colored Hashline diff in the conversation as soon as an edit lands. A row has the change sign, the line number, its short hash, and the source text.
 

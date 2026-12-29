@@ -456,8 +456,13 @@ impl State {
                 self.stream.clear();
                 self.progress = None;
             }
-            Event::ModelPending => self.status = "Thinking".into(),
-            Event::Progress(text) => self.progress = Some(text),
+            Event::ModelPending => self.status = "Waiting for model".into(),
+            Event::Progress(text) => {
+                let text = activity_update(&text);
+                if !text.is_empty() {
+                    self.progress = Some(text.to_owned());
+                }
+            }
             Event::Status(text) => self.status = text,
             Event::Error(error) => {
                 if self.status == "Opening session" {
@@ -1784,13 +1789,24 @@ impl CompactionActivity {
     }
 }
 
-fn activity_title(state: &State, width: usize, theme: Theme) -> Line<'static> {
-    let frames: &[&str] = if theme.ascii {
-        &["-", "\\", "|", "/"]
-    } else {
-        &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-    };
-    let spinner = frames[state.anim_tick % frames.len()];
+fn activity_update(text: &str) -> &str {
+    let text = text.trim();
+    let prefix = "Thinking";
+    if text
+        .get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    {
+        let rest = &text[prefix.len()..];
+        let separator =
+            |ch: char| ch.is_whitespace() || matches!(ch, ':' | '-' | '–' | '—' | '·' | '.' | '…');
+        if rest.chars().next().is_none_or(separator) {
+            return rest.trim_start_matches(separator);
+        }
+    }
+    text
+}
+
+fn activity_line(state: &State, width: usize, theme: Theme) -> Line<'static> {
     let compaction = state
         .compaction
         .as_ref()
@@ -1799,7 +1815,7 @@ fn activity_title(state: &State, width: usize, theme: Theme) -> Line<'static> {
         .or(state.progress.as_deref())
         .unwrap_or(&state.status)
     {
-        "" | "Ready" | "Working" => "Working",
+        "" | "Ready" | "Working" => "Getting started",
         other => other,
     };
     let elapsed = state
@@ -1810,32 +1826,33 @@ fn activity_title(state: &State, width: usize, theme: Theme) -> Line<'static> {
     } else {
         format!("{}m {:02}s", elapsed / 60, elapsed % 60)
     };
-    let label = format!(" {spinner} {} ", sanitize(status).replace('\n', " "));
-    let meta = format!("· {time} ");
-    let mut left = width.saturating_sub(2);
-    let show_time = compaction.is_none() && label.width() + meta.width() <= left;
-    if show_time {
-        left -= meta.width();
-    }
-    let mut title = vec![Span::styled(
-        fit_text(&label, left, theme.ascii),
-        Style::default()
-            .fg(theme.purple)
-            .add_modifier(Modifier::BOLD),
-    )];
-    if show_time {
-        let hint = "· Esc interrupts ";
-        let hint = if label.width() + hint.width() <= left {
-            hint
+    let label = sanitize(status).replace('\n', " ");
+    let mark = if theme.ascii { "o" } else { "•" };
+    let dot = if theme.ascii { "." } else { "·" };
+    let active = (state.anim_tick / 2) % 3;
+    let muted = Style::default().fg(theme.muted);
+    let mut spans = vec![Span::raw(" ")];
+    for index in 0..3 {
+        spans.push(if index == active {
+            Span::styled(mark, Style::default().fg(theme.purple))
         } else {
-            ""
-        };
-        title.push(Span::styled(
-            format!("{meta}{hint}"),
-            Style::default().fg(theme.muted),
-        ));
+            Span::styled(dot, muted)
+        });
     }
-    Line::from(title)
+    spans.push(Span::raw(" "));
+    let available = width.saturating_sub(5);
+    spans.push(Span::raw(fit_text(&label, available, theme.ascii)));
+    if compaction.is_none() {
+        let mut remaining = available.saturating_sub(label.width());
+        for detail in [format!(" · {time}"), " · Esc interrupts".into()] {
+            if detail.width() > remaining {
+                break;
+            }
+            remaining -= detail.width();
+            spans.push(Span::styled(detail, muted));
+        }
+    }
+    Line::from(spans)
 }
 
 fn footer_line(state: &State, width: usize, theme: Theme) -> Line<'static> {
@@ -1993,10 +2010,15 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
         compact_paste,
         theme,
     );
-    let height = (composer_lines.len().clamp(1, 5) as u16 + 2).min(area.height.saturating_sub(3));
-    let [header, body, input, status] = Layout::vertical([
+    let show_activity = state.busy.is_some() || state.compaction.is_some();
+    let activity_height = u16::from(show_activity);
+    let divider_height = u16::from(!show_activity);
+    let height = (composer_lines.len().clamp(1, 5) as u16 + divider_height)
+        .min(area.height.saturating_sub(3 + activity_height));
+    let [header, body, activity, input, status] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
+        Constraint::Length(activity_height),
         Constraint::Length(height),
         Constraint::Length(1),
     ])
@@ -2430,8 +2452,14 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
         );
     }
 
+    if show_activity {
+        frame.render_widget(
+            Paragraph::new(activity_line(state, usize::from(activity.width), theme)),
+            activity,
+        );
+    }
     let (row, col) = cursor_pos;
-    let rows = usize::from(input.height.saturating_sub(2));
+    let rows = usize::from(input.height.saturating_sub(divider_height));
     let first = row.saturating_sub(rows.saturating_sub(1));
     let gutter_glyph = if theme.ascii { "> " } else { "› " };
     let border_color = theme.mode_color(state.mode);
@@ -2440,14 +2468,12 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
     } else {
         border_color
     };
-    let block = Block::default()
-        .borders(Borders::TOP | Borders::BOTTOM)
-        .border_type(BorderType::Plain)
-        .border_style(Style::default().fg(border_color));
-    let block = if state.busy.is_some() || state.compaction.is_some() {
-        block.title(activity_title(state, usize::from(input.width), theme))
+    let block = if show_activity {
+        Block::default()
     } else {
-        block
+        Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(theme.border_dim))
     };
     let display_lines: Vec<Line<'static>> = if state.buf.is_empty() {
         let hint = "Ask Zyra or type / for commands";
@@ -2493,7 +2519,7 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
     {
         frame.set_cursor_position((
             input.x + 3 + (col as u16).min(input.width.saturating_sub(4)),
-            input.y + 1 + ((row - first) as u16).min(input.height.saturating_sub(3)),
+            input.y + divider_height + (row - first) as u16,
         ));
     }
     frame.render_widget(
@@ -3633,7 +3659,7 @@ mod tests {
     }
 
     #[test]
-    fn thinking_uses_the_composer_border_and_clears_without_a_chat_message() {
+    fn activity_uses_a_flat_line_and_replaces_progress_without_a_chat_message() {
         let mut terminal = Terminal::new(TestBackend::new(42, 16)).unwrap();
         let (requests, _) = std::sync::mpsc::channel();
         let mut state = State {
@@ -3646,18 +3672,25 @@ mod tests {
         state.buf.insert_text("Keep this draft");
         assert!(state.event(Event::ModelPending, &requests));
         terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
-        let border: String = terminal
+        let indicator: String = terminal
             .backend()
             .buffer()
             .content
             .chunks(42)
-            .nth(12)
+            .nth(13)
             .unwrap()
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(border.contains("Thinking"));
-        assert!(state.event(Event::Progress("Checking project files".into()), &requests));
+        assert!(indicator.contains("Waiting for model"));
+        assert!(!indicator.contains('─'));
+        let old_dots = activity_line(&state, 42, theme).spans[1..4].to_vec();
+        state.anim_tick += 2;
+        assert_ne!(old_dots, activity_line(&state, 42, theme).spans[1..4]);
+        assert!(state.event(
+            Event::Progress("Thinking: Checking project files".into()),
+            &requests
+        ));
         terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
         let first = terminal
             .backend()
@@ -3667,7 +3700,11 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         assert!(first.contains("Checking project files"));
-        assert!(state.event(Event::Progress("Running tests".into()), &requests));
+        assert!(!first.contains("Thinking"));
+        assert!(state.event(
+            Event::Progress("thinking — Found the failing test".into()),
+            &requests
+        ));
         terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
         let second = terminal
             .backend()
@@ -3676,7 +3713,8 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(second.contains("Running tests"));
+        assert!(second.contains("Found the failing test"));
+        assert!(!second.contains("Thinking"));
         assert!(!second.contains("Checking project files"));
         assert!(state.messages.is_empty());
         assert!(state.event(Event::Delta("Reply".into()), &requests));
@@ -3691,7 +3729,7 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(!rendered2.contains("Thinking"));
-        assert!(!rendered2.contains("Running tests"));
+        assert!(!rendered2.contains("Found the failing test"));
         assert!(rendered2.contains("Keep this draft"));
     }
 
@@ -3715,7 +3753,7 @@ mod tests {
             .buffer()
             .content
             .chunks(46)
-            .nth(12)
+            .nth(13)
             .unwrap()
             .iter()
             .map(|cell| cell.symbol())
