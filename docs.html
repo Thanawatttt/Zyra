@@ -3,117 +3,100 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>docs — zyra</title>
-  <link rel="icon" type="image/svg+xml" href="logo.svg?v=5">
-  <meta name="description" content="Complete Zyra documentation: installation, first-time setup, configuration, attachments, @ picker, background tasks, web search providers, MCP, skills, shortcuts, and benchmarks.">
-  <link rel="stylesheet" href="styles.css?v=5">
+  <title>Docs — Zyra</title>
+  <link rel="icon" type="image/svg+xml" href="logo.svg?v=6">
+  <meta name="description" content="Zyra documentation: install, setup, config, @ attachments, /goal & todo, subagents, background tasks, web search, and Thai prompt optimizer.">
+  <link rel="stylesheet" href="styles.css?v=6">
 </head>
 <body>
-  <div class="read-progress" id="read-progress" aria-hidden="true"></div>
-  <div class="term-bg-dots" aria-hidden="true"></div>
-  <div class="term-scanlines" aria-hidden="true"></div>
-  <canvas id="term-canvas" aria-hidden="true"></canvas>
-
   <div class="nav-wrap">
     <header class="nav">
       <a class="brand" href="index.html">
-        <img class="brand-logo" src="logo.svg?v=5" width="24" height="24" alt="Zyra logo">
-        <span>zyra<span class="brand-prompt">/docs$</span></span>
+        <img class="brand-logo" src="logo.svg?v=6" width="24" height="24" alt="Zyra">
+        <span>Zyra</span>
       </a>
       <nav class="nav-links">
-        <a href="index.html">[home]</a>
-        <a class="active keep-mobile" href="docs.html">[docs]</a>
-        <a href="index.html#benchmarks">[bench]</a>
-        <a class="nav-cta" href="https://github.com/Thanawatttt/Zyra" target="_blank" rel="noreferrer">github ↗</a>
+        <a href="index.html">Home</a>
+        <a class="active keep-mobile" href="docs.html">Docs</a>
+        <a href="index.html#benchmarks">Benchmarks</a>
+        <a class="nav-cta" href="https://github.com/Thanawatttt/Zyra" target="_blank" rel="noreferrer">GitHub</a>
       </nav>
     </header>
   </div>
 
   <div class="wrap docs-layout">
-    <aside class="pane docs-sidebar">
-      <span class="pane-title">─ index ─</span>
-      <input class="docs-search" id="docs-search" type="search" placeholder="/search docs…" aria-label="Search documentation">
-      <div class="search-count" id="search-count"></div>
+    <aside class="sidebar">
+      <input class="search" id="docs-search" type="search" placeholder="Search docs…" aria-label="Search documentation">
 
-      <div class="side-title">getting started</div>
-      <nav class="side-nav">
-        <a class="active" href="#quickstart">quick start &amp; install</a>
-        <a href="#setup">first-time setup</a>
-        <a href="#configuration">config.toml reference</a>
-      </nav>
+      <div class="side-group">
+        <p class="side-label">Start</p>
+        <nav class="side-nav">
+          <a class="active" href="#install">Install</a>
+          <a href="#setup">First-time setup</a>
+          <a href="#config">Configuration</a>
+        </nav>
+      </div>
 
-      <div class="side-title">core features</div>
-      <nav class="side-nav">
-        <a href="#attachments">attachments &amp; @ picker</a>
-        <a href="#background-tasks">timeouts &amp; bg tasks</a>
-        <a href="#web-search">web search providers</a>
-        <a href="#editing">hashline &amp; smart paste</a>
-        <a href="#modes-shortcuts">modes &amp; shortcuts</a>
-      </nav>
+      <div class="side-group">
+        <p class="side-label">Features</p>
+        <nav class="side-nav">
+          <a href="#attachments">Attachments &amp; @ picker</a>
+          <a href="#goal-todo">Goal &amp; Todo box</a>
+          <a href="#subagents">Subagents</a>
+          <a href="#tasks">Background tasks</a>
+          <a href="#web-search">Web search</a>
+          <a href="#thai">Thai token optimizer</a>
+          <a href="#editing">Edits &amp; Smart Paste</a>
+        </nav>
+      </div>
 
-      <div class="side-title">reference</div>
-      <nav class="side-nav">
-        <a href="#integrations">skills, mcp &amp; acp</a>
-        <a href="#cli-commands">cli flags &amp; commands</a>
-        <a href="#benchmarks">release benchmarks</a>
-      </nav>
+      <div class="side-group">
+        <p class="side-label">Reference</p>
+        <nav class="side-nav">
+          <a href="#extensions">Skills, MCP &amp; ACP</a>
+          <a href="#commands">Shortcuts &amp; commands</a>
+          <a href="#benchmarks">Benchmarks</a>
+        </nav>
+      </div>
     </aside>
 
     <main>
-      <section class="pane doc-section" id="quickstart">
-        <span class="pane-title">─ quick start ─</span>
-        <h1>zyra documentation</h1>
-        <p>Zyra is a native Rust terminal coding agent with revision-checked workspace tools, local SQLite sessions and checkpoints, multimodal attachments, background task wakeups, and OpenAI-compatible, OpenAI Responses, and Anthropic support.</p>
-
+      <section class="doc-section" id="install">
+        <h1>Documentation</h1>
+        <p>Zyra is a native Rust terminal coding agent with revision-checked workspace tools, local SQLite sessions and checkpoints, and support for OpenAI-compatible, Responses, and Anthropic endpoints.</p>
         <h3>Linux x86-64 / ARM64</h3>
         <div class="code-block">
-          <div class="code-head"><span>bash</span><button class="copy-btn" type="button" data-copy="cmd-linux">[copy]</button></div>
-          <pre><code id="cmd-linux">curl -fsSL https://raw.githubusercontent.com/Thanawatttt/Zyra/main/scripts/install-release.sh | bash
+          <div class="code-head"><span>bash</span><button class="copy-btn" type="button" data-copy="c-lin">Copy</button></div>
+          <pre><code id="c-lin">curl -fsSL https://raw.githubusercontent.com/Thanawatttt/Zyra/main/scripts/install-release.sh | bash
 export PATH="$HOME/.local/bin:$PATH"
 zyra --workspace /path/to/project</code></pre>
         </div>
-
-        <h3>Windows x64 (PowerShell)</h3>
+        <h3>Windows x64</h3>
         <div class="code-block">
-          <div class="code-head"><span>powershell</span><button class="copy-btn" type="button" data-copy="cmd-win">[copy]</button></div>
-          <pre><code id="cmd-win">irm https://raw.githubusercontent.com/Thanawatttt/Zyra/main/scripts/install-release.ps1 | iex
+          <div class="code-head"><span>powershell</span><button class="copy-btn" type="button" data-copy="c-win">Copy</button></div>
+          <pre><code id="c-win">irm https://raw.githubusercontent.com/Thanawatttt/Zyra/main/scripts/install-release.ps1 | iex
 zyra --workspace C:\path\to\project</code></pre>
-        </div>
-
-        <h3>Build from source</h3>
-        <p>Requires Rust 1.88+ and a C compiler for bundled SQLite and Tree-sitter grammars.</p>
-        <div class="code-block">
-          <div class="code-head"><span>bash</span><button class="copy-btn" type="button" data-copy="cmd-src">[copy]</button></div>
-          <pre><code id="cmd-src">git clone https://github.com/Thanawatttt/Zyra.git
-cd Zyra
-cargo build --release --locked
-./target/release/zyra --doctor</code></pre>
         </div>
       </section>
 
-      <section class="pane doc-section" id="setup">
-        <span class="pane-title blue">─ /setup ─</span>
-        <h2>First-Time Setup</h2>
-        <p>On first interactive launch (when <code>config.toml</code> does not exist and neither <code>OPENAI_API_KEY</code> nor <code>OPENAI_BASE_URL</code> is set), Zyra opens the interactive setup screen automatically. Re-open anytime with <code>/setup</code>.</p>
+      <section class="doc-section" id="setup">
+        <h2>First-time setup</h2>
+        <p>On first interactive launch (no <code>config.toml</code> and no <code>OPENAI_API_KEY</code>/<code>OPENAI_BASE_URL</code>), Zyra opens <code>/setup</code> automatically.</p>
         <ul>
-          <li><strong>Provider:</strong> cycle <code>openai-compatible</code>, <code>openai-responses</code>, and <code>anthropic</code> with <code>←</code>/<code>→</code>.</li>
-          <li><strong>Base URL &amp; API Key:</strong> supports typing and pasting. Keys are masked and saved privately in sibling <code>credentials.env</code> (mode <code>0600</code> on Unix) — never in <code>config.toml</code>.</li>
-          <li><strong>Local endpoints:</strong> leave API Key blank for Ollama (<code>http://127.0.0.1:11434/v1</code>) or LM Studio; Zyra omits <code>api_key_env</code> automatically.</li>
-          <li><strong>Fetch models:</strong> press <code>Ctrl+F</code> or select <code>[ Fetch models ]</code> to query <code>/models</code> with the transient key without writing to disk.</li>
-          <li><strong>Pick &amp; save:</strong> type in Model to filter, pick with <code>↑</code>/<code>↓</code> + <code>Enter</code>, and save with <code>Ctrl+S</code>. Press <code>Esc</code> to skip.</li>
+          <li>Enter Base URL and API key (paste supported). Keys save privately to sibling <code>credentials.env</code> (mode <code>0600</code> on Unix), never in <code>config.toml</code>.</li>
+          <li>Leave API key blank for local endpoints like Ollama (<code>http://127.0.0.1:11434/v1</code>).</li>
+          <li>Press <code>Ctrl+F</code> to fetch live models from <code>/models</code>, filter with the keyboard, pick with <code>Enter</code>, and save with <code>Ctrl+S</code>. Press <code>Esc</code> to skip.</li>
         </ul>
       </section>
 
-      <section class="pane doc-section" id="configuration">
-        <span class="pane-title">─ config.toml ─</span>
-        <h2>Configuration Reference</h2>
-        <p>Run <code>zyra --doctor</code> to print config, data, and cache paths. Edit settings live in the TUI with <code>/config</code> and fetch models with <code>/models</code>.</p>
+      <section class="doc-section" id="config">
+        <h2>Configuration</h2>
+        <p>Run <code>zyra --doctor</code> for exact paths. Edit live in the TUI with <code>/config</code> and fetch models with <code>/models</code>.</p>
         <div class="code-block">
-          <div class="code-head"><span>config.toml</span><button class="copy-btn" type="button" data-copy="cmd-cfg">[copy]</button></div>
-          <pre><code id="cmd-cfg">[agent]
+          <div class="code-head"><span>config.toml</span><button class="copy-btn" type="button" data-copy="c-cfg">Copy</button></div>
+          <pre><code id="c-cfg">[agent]
 default_model = "primary"
 permission_mode = "ask"
-max_tool_rounds = 40
 
 [providers.primary]
 type = "openai-compatible" # or "openai-responses" | "anthropic"
@@ -130,162 +113,120 @@ stream = true
 [context]
 auto_compact = true
 compact_threshold = 0.85
-preserve_recent_turns = 8
 workspace_memory = true
-
-[updates]
-check_on_start = true
-auto_install = false</code></pre>
+optimize_thai_prompt = true</code></pre>
         </div>
       </section>
 
-      <section class="pane doc-section" id="attachments">
-        <span class="pane-title blue">─ @attach ─</span>
-        <h2>Attachments &amp; @ File Picker</h2>
+      <section class="doc-section" id="attachments">
+        <h2>Attachments &amp; <code>@</code> picker</h2>
         <ul>
-          <li>Type <code>@</code> at start of input or after whitespace to browse files off the terminal thread.</li>
-          <li><code>Enter</code>/<code>Tab</code> on a folder drills in (<code>@src/</code>); on a file/image inserts a pill.</li>
-          <li>Commands: <code>/attach &lt;path&gt;</code> and <code>/image &lt;path&gt;</code> (workspace-relative, absolute, <code>~/</code>, quoted Windows paths).</li>
+          <li>Type <code>@</code> to list files/folders off the terminal thread. Press <code>Enter</code>/<code>Tab</code> to drill into folders or attach files/images as pills.</li>
+          <li>Or run <code>/attach &lt;path&gt;</code> / <code>/image &lt;path&gt;</code> (supports workspace-relative paths, full paths, <code>~/</code>, and quoted Windows paths).</li>
+          <li>Text files (UTF-8, ≤512 KiB) are secret-redacted and inlined; images (PNG/JPEG/WebP/GIF, ≤10 MiB) are Base64-encoded natively for OpenAI &amp; Anthropic vision.</li>
         </ul>
-        <div class="doc-table-wrap">
-          <table class="doc-table">
-            <thead><tr><th>Type</th><th>Limits</th><th>Provider format</th></tr></thead>
-            <tbody>
-              <tr><td>Text files</td><td>UTF-8, ≤ 512 KiB</td><td>Secret-redacted and inlined as <code>&lt;attached_file&gt;</code> blocks.</td></tr>
-              <tr><td>Images</td><td>PNG/JPEG/WebP/GIF, ≤ 10 MiB</td><td>Base64 <code>image_url</code> (OpenAI-compatible), <code>input_image</code> (Responses), or <code>image</code> (Anthropic).</td></tr>
-            </tbody>
-          </table>
-        </div>
       </section>
 
-      <section class="pane doc-section" id="background-tasks">
-        <span class="pane-title amber">─ bg tasks ─</span>
-        <h2>Command Timeouts &amp; Background Tasks</h2>
+      <section class="doc-section" id="goal-todo">
+        <h2>Autonomous <code>/goal</code> &amp; Agent Todo box</h2>
+        <p>Run <code>/goal &lt;objective&gt;</code> to launch an autonomous execution loop (up to 5 rounds, interrupt anytime with <code>Esc</code>). The AI breaks the goal into its own checklist via the <code>todo</code> tool, keeps one item <code>in_progress</code>, marks verified items <code>done</code>, and automatically continues remaining items until complete.</p>
+        <p>The live <strong>Agent Goal &amp; Todo</strong> box appears above the composer (and in <code>Ctrl+T</code>) with a progress bar and colored status badges. Toggle it with <code>/todo box</code>, view with <code>/goal</code>, or clear with <code>/goal clear</code>.</p>
+      </section>
+
+      <section class="doc-section" id="subagents">
+        <h2>Smart subagents</h2>
+        <p>The agent can delegate focused work via the <code>subagent</code> tool with isolated contexts and strict budgets:</p>
         <ul>
-          <li><code>execute</code> and <code>verify</code> accept <code>timeout_ms</code> up to <strong>3,600,000 ms (1 h)</strong> (default <code>120000</code>).</li>
-          <li><code>execute</code> with <code>background: true</code> returns a tracked <code>task_id</code> + <code>timeout_ms</code> immediately.</li>
-          <li>When finished (exit, timeout, or error), output is archived in SQLite and the agent wakes automatically with a paired notification turn.</li>
-          <li>Agent tool: <code>task</code> (<code>list</code> / <code>status</code> / <code>kill</code>).</li>
+          <li><code>research</code> &amp; <code>review</code> — read-only, always capped at <code>Plan</code> mode even under parent <code>YOLO</code>. Support parallel fan-out of 1–4 tasks via the <code>tasks</code> array.</li>
+          <li><code>verify</code> &amp; <code>coder</code> — respect the parent permission ceiling and route edits through revision checks and checkpoints.</li>
+          <li>Run <code>/subagents</code> to view default budgets and recent runs.</li>
         </ul>
+      </section>
+
+      <section class="doc-section" id="tasks">
+        <h2>Timeouts &amp; background tasks</h2>
+        <p><code>execute</code> and <code>verify</code> accept <code>timeout_ms</code> up to 1 hour (<code>3600000</code> ms). With <code>background: true</code> (or <code>/bg --timeout 5m &lt;cmd&gt;</code>), Zyra shows a live elapsed timer above the composer (<code>12m 34s / 1h 00m</code>) and wakes the agent automatically when the task finishes.</p>
         <div class="code-block">
-          <div class="code-head"><span>tui</span><button class="copy-btn" type="button" data-copy="cmd-bg">[copy]</button></div>
-          <pre><code id="cmd-bg">/bg --timeout 60s cargo test --locked
-/bg --timeout 5m cargo build --release
+          <div class="code-head"><span>tui</span><button class="copy-btn" type="button" data-copy="c-bg">Copy</button></div>
+          <pre><code id="c-bg">/bg --timeout 60s cargo test --locked
 /jobs
 /job job-1
 /kill job-1</code></pre>
         </div>
       </section>
 
-      <section class="pane doc-section" id="web-search">
-        <span class="pane-title violet">─ web_search ─</span>
-        <h2>Web Search Providers</h2>
+      <section class="doc-section" id="web-search">
+        <h2>Web search providers</h2>
         <div class="code-block">
-          <div class="code-head"><span>config.toml</span><button class="copy-btn" type="button" data-copy="cmd-ws">[copy]</button></div>
-          <pre><code id="cmd-ws"># Self-hosted SearXNG (JSON format enabled; API key optional)
-[web_search]
-type = "searxng"
+          <div class="code-head"><span>config.toml</span><button class="copy-btn" type="button" data-copy="c-ws">Copy</button></div>
+          <pre><code id="c-ws">[web_search]
+type = "searxng"   # "searxng" | "duckduckgo" | "brave"
 base_url = "http://127.0.0.1:8080"
-# api_key_env = "SEARXNG_API_KEY"
-
-# DuckDuckGo HTML (no API key required)
-# [web_search]
-# type = "duckduckgo"
-
-# Brave Search (default when type is omitted)
-# [web_search]
-# type = "brave"
-# api_key_env = "BRAVE_SEARCH_API_KEY"</code></pre>
+# api_key_env = "SEARXNG_API_KEY"</code></pre>
         </div>
-        <div class="callout">
-          All providers allow HTTP/HTTPS links only (no embedded credentials, 512 KiB cap). If DuckDuckGo returns a bot challenge, Zyra reports the error instead of bypassing it — use SearXNG or Brave for reliable automated search.
-        </div>
+        <div class="note">If DuckDuckGo returns a bot challenge, Zyra reports an error instead of bypassing it. Use SearXNG or Brave for reliable automated search.</div>
       </section>
 
-      <section class="pane doc-section" id="editing">
-        <span class="pane-title green">─ hashline &amp; paste ─</span>
-        <h2>Hashline Edits &amp; Smart Paste</h2>
-        <div class="code-block">
-          <div class="code-head"><span>diff</span></div>
-          <pre><code>File: src/lib.rs (Edited)
-- 12:9f21 | let timeout = 15;
-+ 12:4c83 | let timeout = 30;</code></pre>
-        </div>
-        <p>Every edit checks full BLAKE3 revision and short line anchors through the SQLite checkpoint journal (<code>/diff</code>, <code>/undo</code>, <code>/redo</code>, <code>/rewind</code>). Smart Paste collapses large pastes (including Windows ConPTY bursts), spills large content to disk, and supports OSC 52 copy.</p>
+      <section class="doc-section" id="thai">
+        <h2>Thai prompt token optimizer</h2>
+        <p>Enabled by default (<code>[context].optimize_thai_prompt = true</code>). Locally removes zero-width characters, accidental Thai elongation, redundant whitespace, and harmless polite fillers from Thai prose while leaving code blocks, inline code, URLs, and attached files completely untouched.</p>
+        <p>Use <code>/thai on</code>, <code>/thai off</code>, or <code>/thai test &lt;text&gt;</code> to preview estimated token savings.</p>
       </section>
 
-      <section class="pane doc-section" id="modes-shortcuts">
-        <span class="pane-title">─ shortcuts ─</span>
-        <h2>Modes &amp; Keyboard Shortcuts</h2>
-        <div class="doc-table-wrap">
-          <table class="doc-table">
-            <thead><tr><th>Shortcut</th><th>Action</th></tr></thead>
-            <tbody>
-              <tr><td><code>Enter</code> / <code>Shift+Enter</code> / <code>Ctrl+J</code></td><td>Submit or newline (opens preview when focused on paste pill)</td></tr>
-              <tr><td><code>Shift+Tab</code></td><td>Cycle permission modes (<code>Plan</code> → <code>Ask</code> → <code>Edit</code> → <code>Auto</code> → <code>YOLO</code>)</td></tr>
-              <tr><td><code>@</code></td><td>Open live folder/file attachment picker</td></tr>
-              <tr><td><code>Ctrl+P</code> / <code>Ctrl+O</code></td><td>Command palette / toggle tool &amp; paste details</td></tr>
-              <tr><td><code>Ctrl+T</code> / <code>Ctrl+R</code></td><td>Task pane / search session history</td></tr>
-              <tr><td><code>Ctrl+Z</code> / <code>Ctrl+Y</code></td><td>Undo / redo in composer</td></tr>
-              <tr><td><code>PageUp</code> / <code>PageDown</code> / Wheel</td><td>Scroll conversation</td></tr>
-              <tr><td><code>Esc</code> / <code>Ctrl+C</code> / <code>Ctrl+D</code></td><td>Interrupt / clear input / exit</td></tr>
-            </tbody>
-          </table>
-        </div>
+      <section class="doc-section" id="editing">
+        <h2>Hashline edits &amp; Smart Paste</h2>
+        <p>Every file write validates full BLAKE3 revisions and short line anchors through the SQLite checkpoint journal. Inspect with <code>/diff</code>, revert with <code>/undo</code>, reapply with <code>/redo</code>. Smart Paste collapses large pastes (including Windows ConPTY bursts), supports virtualized previews, disk spill, and OSC 52 copy.</p>
       </section>
 
-      <section class="pane doc-section" id="integrations">
-        <span class="pane-title green">─ extensions ─</span>
+      <section class="doc-section" id="extensions">
         <h2>Skills, MCP &amp; ACP</h2>
         <ul>
-          <li><strong>Skills:</strong> Markdown workflows in <code>.zyra/skills/&lt;name&gt;/SKILL.md</code> (run via <code>/skill run &lt;name&gt; &lt;task&gt;</code>).</li>
-          <li><strong>MCP (stdio):</strong> configure <code>[mcp.&lt;name&gt;]</code> with <code>program</code>, <code>args</code>, <code>timeout_ms</code>, optional <code>env_vars</code>.</li>
+          <li><strong>Skills:</strong> Markdown workflows in <code>.zyra/skills/&lt;name&gt;/SKILL.md</code>; run with <code>/skill run &lt;name&gt; &lt;task&gt;</code>.</li>
+          <li><strong>MCP (stdio):</strong> configure <code>[mcp.&lt;name&gt;]</code> and inspect with <code>/mcp</code> / <code>/mcp tools &lt;name&gt;</code>.</li>
           <li><strong>ACP:</strong> run <code>zyra --acp</code> for newline-delimited JSON-RPC 2.0 on stdio.</li>
         </ul>
       </section>
 
-      <section class="pane doc-section" id="cli-commands">
-        <span class="pane-title">─ reference ─</span>
-        <h2>CLI Flags &amp; Slash Commands</h2>
-        <div class="doc-table-wrap">
-          <table class="doc-table">
-            <thead><tr><th>Group</th><th>Commands / Flags</th></tr></thead>
+      <section class="doc-section" id="commands">
+        <h2>Shortcuts &amp; commands</h2>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Key / Command</th><th>Action</th></tr></thead>
             <tbody>
-              <tr><td>CLI flags</td><td><code>--workspace</code>, <code>--config</code>, <code>--model</code>, <code>--yolo</code>, <code>-p</code>, <code>--approve</code>, <code>--resume</code>, <code>-c</code>, <code>resume --session-id</code>, <code>--history</code>, <code>--acp</code>, <code>--doctor</code></td></tr>
-              <tr><td>Setup &amp; models</td><td><code>/setup</code>, <code>/config</code>, <code>/model</code>, <code>/models</code>, <code>/thinking</code>, <code>/providers</code>, <code>/mode</code>, <code>/plan</code>, <code>/build</code>, <code>/yolo</code></td></tr>
-              <tr><td>Files &amp; paste</td><td><code>@</code> picker, <code>/attach</code>, <code>/image</code>, <code>/paste [list|preview|edit|expand|collapse|clear|settings]</code></td></tr>
-              <tr><td>Tasks &amp; repo</td><td><code>/bg [--timeout]</code>, <code>/jobs</code>, <code>/job</code>, <code>/kill</code>, <code>/files</code>, <code>/search</code>, <code>/symbols</code>, <code>/lsp</code>, <code>/index</code>, <code>/deps</code>, <code>/queue</code></td></tr>
-              <tr><td>Sessions</td><td><code>/resume</code>, <code>/sessions</code>, <code>/history</code>, <code>/new [--clean]</code>, <code>/memory</code>, <code>/rename</code>, <code>/pin</code>, <code>/archive</code>, <code>/fork</code>, <code>/delete-session</code>, <code>/tasks</code>, <code>/export</code></td></tr>
-              <tr><td>Checkpoints</td><td><code>/checkpoints</code>, <code>/diff</code>, <code>/undo</code>, <code>/redo</code>, <code>/rewind</code>, <code>/output</code>, <code>/compact [preview]</code>, <code>/update</code>, <code>/usage</code>, <code>/status</code>, <code>/doctor</code></td></tr>
+              <tr><td><code>Enter</code> / <code>Shift+Enter</code></td><td>Submit prompt or insert newline</td></tr>
+              <tr><td><code>Shift+Tab</code></td><td>Cycle permission modes</td></tr>
+              <tr><td><code>@</code></td><td>Open live file &amp; folder attachment picker</td></tr>
+              <tr><td><code>Ctrl+P</code> / <code>Ctrl+O</code> / <code>Ctrl+T</code></td><td>Command palette / details / session &amp; todo pane</td></tr>
+              <tr><td><code>Esc</code> / <code>Ctrl+C</code> / <code>Ctrl+D</code></td><td>Interrupt / clear input / exit</td></tr>
+              <tr><td><code>/setup</code>, <code>/config</code>, <code>/models</code></td><td>Configure provider, URL, API key, and live model list</td></tr>
+              <tr><td><code>/goal</code>, <code>/todo</code>, <code>/subagents</code></td><td>Autonomous goals, checklist box, and subagent runs</td></tr>
+              <tr><td><code>/attach</code>, <code>/image</code>, <code>/thai</code></td><td>Attach files/images and toggle Thai token optimizer</td></tr>
             </tbody>
           </table>
         </div>
       </section>
 
-      <section class="pane doc-section" id="benchmarks">
-        <span class="pane-title green">─ benchmarks ─</span>
-        <h2>Verified Release Benchmarks</h2>
+      <section class="doc-section" id="benchmarks">
+        <h2>Release benchmarks</h2>
         <p>Windows 11 x86-64 MSVC · <code>rustc 1.100.0</code> · <code>cargo test --release --locked --test benchmarks -- --ignored --nocapture</code></p>
-        <div class="doc-table-wrap">
-          <table class="doc-table">
-            <thead><tr><th>Benchmark</th><th>Result</th><th>Workload</th></tr></thead>
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th>Operation</th><th>Result</th><th>Workload</th></tr></thead>
             <tbody>
-              <tr><td>First <code>--version</code> process</td><td><code>15.66 ms</code></td><td>Cold process launch</td></tr>
-              <tr><td>Warm <code>--version</code> mean</td><td><code>14.88 ms</code></td><td>Mean of 20 launches</td></tr>
-              <tr><td>Workspace traversal</td><td><code>5.41 ms</code></td><td>1,000 generated <code>.rs</code> files</td></tr>
-              <tr><td>Native full-workspace search</td><td><code>144.22 MiB/s</code></td><td>Miss across 1,000 files (~3.8 MiB)</td></tr>
-              <tr><td>Native hit search (limit 50)</td><td><code>5.61 ms</code></td><td>674.53 MiB/s scanned cap</td></tr>
-              <tr><td>In-memory Hashline edit</td><td><code>11.35 µs</code></td><td>Mean of 3,000 iterations</td></tr>
-              <tr><td>Unified patch apply</td><td><code>10.20 µs</code></td><td>Mean of 1,000 iterations</td></tr>
-              <tr><td>Tree-sitter AST symbol index</td><td><code>2.62 ms</code></td><td>128 Rust functions (200 runs)</td></tr>
-              <tr><td>Smart Paste (10k lines)</td><td><code>0.44 ms / 67.60 µs / 0.07 ms</code></td><td>Collapse / 40L preview / expand</td></tr>
-              <tr><td>Incremental repo index (500 files)</td><td><code>93.18 / 29.55 ms</code></td><td>Cold scan / warm reuse</td></tr>
-              <tr><td>Checkpoint journal cycle</td><td><code>6.52 / 16.55 / 6.50 ms</code></td><td>Edit / undo / redo</td></tr>
-              <tr><td>Base64 image encoding</td><td><code>443.26 MiB/s</code></td><td>1 MiB × 20 iterations</td></tr>
-              <tr><td>SQLite message restoration</td><td><code>3.55 ms</code></td><td>300 stored messages</td></tr>
-              <tr><td>Output compression</td><td><code>2.84 ms</code></td><td>360,031 raw bytes → 111 bytes</td></tr>
-              <tr><td>Native 2-stage pipeline</td><td><code>77.64 ms</code></td><td><code>git --version | git hash-object --stdin</code></td></tr>
-              <tr><td>Structured process capture</td><td><code>80.64 ms</code></td><td><code>git --version</code></td></tr>
+              <tr><td>First <code>--version</code></td><td class="num">15.66 ms</td><td class="desc">Cold process launch</td></tr>
+              <tr><td>Warm <code>--version</code></td><td class="num">14.88 ms</td><td class="desc">Mean of 20 launches</td></tr>
+              <tr><td>Workspace traversal</td><td class="num">5.41 ms</td><td class="desc">1,000 generated <code>.rs</code> files</td></tr>
+              <tr><td>Full-workspace search</td><td class="num">144.22 MiB/s</td><td class="desc">Miss across 1,000 files</td></tr>
+              <tr><td>Hit search (limit 50)</td><td class="num">5.61 ms</td><td class="desc">674.53 MiB/s scanned cap</td></tr>
+              <tr><td>Hashline edit</td><td class="num">11.35 µs</td><td class="desc">Mean of 3,000 iterations</td></tr>
+              <tr><td>Unified patch apply</td><td class="num">10.20 µs</td><td class="desc">Mean of 1,000 iterations</td></tr>
+              <tr><td>Tree-sitter symbol index</td><td class="num">2.62 ms</td><td class="desc">128 Rust functions</td></tr>
+              <tr><td>Smart Paste 10k lines</td><td class="num">0.44 ms</td><td class="desc">Collapse (preview 67.60 µs, expand 0.07 ms)</td></tr>
+              <tr><td>Incremental repo index</td><td class="num">93.18 / 29.55 ms</td><td class="desc">500 files cold / warm reuse</td></tr>
+              <tr><td>Checkpoint edit / undo / redo</td><td class="num">6.52 / 16.55 / 6.50 ms</td><td class="desc">SQLite journal cycle</td></tr>
+              <tr><td>Base64 image encoding</td><td class="num">443.26 MiB/s</td><td class="desc">1 MiB × 20 iterations</td></tr>
+              <tr><td>SQLite message restore</td><td class="num">3.55 ms</td><td class="desc">300 stored messages</td></tr>
+              <tr><td>Output compression</td><td class="num">2.84 ms</td><td class="desc">360,031 B → 111 B</td></tr>
             </tbody>
           </table>
         </div>
@@ -295,15 +236,15 @@ base_url = "http://127.0.0.1:8080"
 
   <footer class="footer">
     <div class="wrap footer-inner">
-      <span><span class="c-cyan">zyra</span> v0.2.5 │ MIT License</span>
+      <span>Zyra v0.2.5 · MIT License</span>
       <div class="footer-links">
-        <a href="index.html">home</a>
-        <a href="https://github.com/Thanawatttt/Zyra" target="_blank" rel="noreferrer">github</a>
-        <a href="https://github.com/Thanawatttt/Zyra/releases" target="_blank" rel="noreferrer">releases</a>
+        <a href="index.html">Home</a>
+        <a href="https://github.com/Thanawatttt/Zyra" target="_blank" rel="noreferrer">GitHub</a>
+        <a href="https://github.com/Thanawatttt/Zyra/releases" target="_blank" rel="noreferrer">Releases</a>
       </div>
     </div>
   </footer>
 
-  <script src="app.js?v=5"></script>
+  <script src="app.js?v=6"></script>
 </body>
 </html>
