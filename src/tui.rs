@@ -1,5 +1,7 @@
 use crate::{
-    agent::{COMMANDS, ConfigForm, Event, MAX_ANSWER_BYTES, ModelInfo, Request},
+    agent::{
+        AttachmentRef, COMMANDS, ConfigForm, Event, FileEntry, MAX_ANSWER_BYTES, ModelInfo, Request,
+    },
     config::PasteConfig,
     paste::{
         PasteAccumulator, PersistedPaste, Segment, SegmentedBuffer, format_count, format_size,
@@ -189,6 +191,12 @@ const PERMISSION_MODES: &[(&str, &str)] = &[
     ("yolo", "Auto-approve edits and commands (no prompts)"),
 ];
 
+struct FilePickerState {
+    query: String,
+    entries: Vec<FileEntry>,
+    selected: usize,
+}
+
 enum PickerModal {
     Models {
         models: Vec<ModelInfo>,
@@ -205,6 +213,156 @@ enum PickerModal {
         form: ConfigForm,
         field: usize,
     },
+    Setup(SetupState),
+}
+
+const PROVIDER_TYPES: &[&str] = &["openai-compatible", "openai-responses", "anthropic"];
+const SETUP_FIELDS: usize = 6; // 0=Provider, 1=URL, 2=API Key, 3=Fetch, 4=Model, 5=Save
+
+struct SetupState {
+    form: ConfigForm,
+    field: usize,
+    models: Vec<String>,
+    model_selected: usize,
+    model_scroll: usize,
+    fetching: Option<Cancel>,
+    saving: bool,
+    notice: Option<(bool, String)>,
+}
+
+impl SetupState {
+    fn new(mut form: ConfigForm) -> Self {
+        if form.base_url.trim().is_empty() {
+            form.base_url = "https://api.openai.com/v1".into();
+        }
+        Self {
+            form,
+            field: 1,
+            models: Vec::new(),
+            model_selected: 0,
+            model_scroll: 0,
+            fetching: None,
+            saving: false,
+            notice: None,
+        }
+    }
+
+    fn filtered_models(&self) -> Vec<&str> {
+        if self.models.is_empty() {
+            return Vec::new();
+        }
+        let query = self.form.model_id.trim();
+        if query.is_empty() || self.models.iter().any(|m| m.eq_ignore_ascii_case(query)) {
+            return self.models.iter().map(String::as_str).collect();
+        }
+        let needle = query.to_ascii_lowercase();
+        self.models
+            .iter()
+            .filter(|m| m.to_ascii_lowercase().contains(&needle))
+            .map(String::as_str)
+            .collect()
+    }
+
+    fn cycle_provider(&mut self, dir: isize) {
+        let idx = PROVIDER_TYPES
+            .iter()
+            .position(|t| *t == self.form.provider_type)
+            .unwrap_or(0) as isize;
+        let len = PROVIDER_TYPES.len() as isize;
+        let next = PROVIDER_TYPES[(idx + dir).rem_euclid(len) as usize];
+        if next != self.form.provider_type {
+            self.form.provider_type = next.to_owned();
+            let url = self.form.base_url.trim().trim_end_matches('/');
+            if url.is_empty()
+                || url == "https://api.openai.com/v1"
+                || url == "https://api.anthropic.com/v1"
+            {
+                self.form.base_url = if next == "anthropic" {
+                    "https://api.anthropic.com/v1".into()
+                } else {
+                    "https://api.openai.com/v1".into()
+                };
+            }
+            self.models.clear();
+            self.model_selected = 0;
+            self.model_scroll = 0;
+            self.notice = None;
+        }
+    }
+
+    fn insert_paste(&mut self, text: &str) {
+        let clean: String = text
+            .chars()
+            .filter(|c| !c.is_control() && !matches!(c, '\r' | '\n'))
+            .collect();
+        if clean.is_empty() {
+            return;
+        }
+        match self.field {
+            1 => self.form.base_url.push_str(&clean),
+            2 => self.form.api_key.push_str(&clean),
+            4 => {
+                self.form.model_id.push_str(&clean);
+                self.model_selected = 0;
+                self.model_scroll = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn trigger_fetch(&mut self, requests: &Sender<Request>) {
+        if let Some(prev) = self.fetching.take() {
+            prev.set();
+        }
+        let url = self.form.base_url.trim();
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            self.notice = Some((
+                true,
+                "Enter a Base URL starting with http:// or https://".into(),
+            ));
+            self.field = 1;
+            return;
+        }
+        let cancel = Cancel::default();
+        self.fetching = Some(cancel.clone());
+        self.notice = Some((false, "Fetching models from /models…".into()));
+        let _ = requests.send(Request::FetchSetupModels {
+            form: self.form.clone(),
+            cancel,
+        });
+    }
+
+    fn trigger_save(&mut self, requests: &Sender<Request>) {
+        if self.saving {
+            return;
+        }
+        let url = self.form.base_url.trim();
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            self.notice = Some((true, "Base URL must start with http:// or https://".into()));
+            self.field = 1;
+            return;
+        }
+        if self.form.model_id.trim().is_empty() {
+            self.notice = Some((true, "Select a fetched model or enter a model ID".into()));
+            self.field = 4;
+            return;
+        }
+        if let Some(prev) = self.fetching.take() {
+            prev.set();
+        }
+        self.saving = true;
+        self.notice = Some((false, "Saving configuration…".into()));
+        let _ = requests.send(Request::SaveSetup(self.form.clone()));
+    }
+}
+
+fn is_local_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("https://localhost")
 }
 
 pub struct ExitSummary {
@@ -277,6 +435,7 @@ struct State {
     history_index: Option<usize>,
     prompt_history: Vec<SegmentedBuffer>,
     palette: bool,
+    file_picker: Option<FilePickerState>,
     details: bool,
     task_pane: bool,
     tasks: Vec<serde_json::Value>,
@@ -332,6 +491,7 @@ impl Default for State {
             history_index: None,
             prompt_history: Vec::new(),
             palette: false,
+            file_picker: None,
             details: false,
             task_pane: false,
             tasks: Vec::new(),
@@ -513,6 +673,45 @@ impl State {
                 self.sessions = Some(sessions);
                 self.selection = 0;
                 self.palette = false;
+                self.file_picker = None;
+            }
+            Event::FileList { query, entries } => {
+                if let Some(fp) = &mut self.file_picker
+                    && fp.query == query
+                {
+                    fp.entries = entries;
+                    fp.selected = fp.selected.min(fp.entries.len().saturating_sub(1));
+                }
+            }
+            Event::Attach {
+                path,
+                is_image,
+                label,
+            } => {
+                let atom = if is_image {
+                    Segment::ImageRef {
+                        path,
+                        label: Some(label),
+                    }
+                } else {
+                    Segment::FileRef {
+                        path,
+                        label: Some(label),
+                    }
+                };
+                self.buf.insert_atom(atom);
+                self.buf.insert_text(" ");
+                self.file_picker = None;
+                self.status = if is_image {
+                    "Image attached · press Enter to send".into()
+                } else {
+                    "File attached · press Enter to send".into()
+                };
+            }
+            Event::JobStartedTurn(cancel) => {
+                self.busy = Some(cancel);
+                self.busy_started = Some(Instant::now());
+                self.status = "Task finished · reporting".into();
             }
             Event::Models { models, thinking } => {
                 let selected = models.iter().position(|m| m.active).unwrap_or(0);
@@ -532,6 +731,59 @@ impl State {
                 self.picker = Some(PickerModal::Config { form, field: 1 });
                 self.palette = false;
             }
+            Event::SetupModal(form) => {
+                self.picker = Some(PickerModal::Setup(SetupState::new(form)));
+                self.palette = false;
+            }
+            Event::SetupModels(res) => {
+                if let Some(PickerModal::Setup(setup)) = &mut self.picker {
+                    setup.fetching = None;
+                    match res {
+                        Ok(ids) => {
+                            setup.model_selected = 0;
+                            setup.model_scroll = 0;
+                            if ids.is_empty() {
+                                setup.models.clear();
+                                setup.notice = Some((
+                                    true,
+                                    "No models returned by /models — type a model ID manually"
+                                        .into(),
+                                ));
+                            } else {
+                                let count = ids.len();
+                                let existing = setup.form.model_id.trim();
+                                if let Some(pos) = ids.iter().position(|m| m == existing) {
+                                    setup.model_selected = pos;
+                                }
+                                setup.models = ids;
+                                setup.field = 4;
+                                setup.notice = Some((
+                                    false,
+                                    format!("Fetched {count} models · ↑↓ and Enter to pick"),
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            setup.notice = Some((true, err));
+                        }
+                    }
+                }
+            }
+            Event::SetupResult(res) => match res {
+                Ok(model_id) => {
+                    self.picker = None;
+                    self.status = format!("Setup complete · {model_id}");
+                }
+                Err(err) => {
+                    if let Some(PickerModal::Setup(setup)) = &mut self.picker {
+                        setup.saving = false;
+                        setup.notice = Some((true, err));
+                    } else {
+                        self.status = "Needs attention".into();
+                        self.message(Message::new("error", err));
+                    }
+                }
+            },
             Event::Thinking(level) => self.thinking = level,
             Event::Usage { input, output } => {
                 self.tokens_in = self.tokens_in.saturating_add(input);
@@ -731,8 +983,68 @@ impl State {
 }
 
 impl State {
+    fn sync_file_picker(&mut self, requests: &Sender<Request>) {
+        if self.palette {
+            self.file_picker = None;
+            return;
+        }
+        match self.buf.at_query_before_cursor() {
+            Some(query) => {
+                let needs_fetch = self.file_picker.as_ref().is_none_or(|fp| fp.query != query);
+                if needs_fetch {
+                    self.file_picker = Some(FilePickerState {
+                        query: query.clone(),
+                        entries: Vec::new(),
+                        selected: 0,
+                    });
+                    let _ = requests.send(Request::ListDir(query));
+                }
+            }
+            None => self.file_picker = None,
+        }
+    }
+
+    fn apply_file_picker_entry(&mut self, requests: &Sender<Request>) -> bool {
+        let Some(fp) = &self.file_picker else {
+            return false;
+        };
+        let Some(entry) = fp.entries.get(fp.selected).cloned() else {
+            return false;
+        };
+        if entry.is_dir {
+            let next_query = format!("{}/", entry.path.trim_end_matches('/'));
+            self.buf
+                .replace_at_token_with_text(&format!("@{next_query}"));
+            self.file_picker = Some(FilePickerState {
+                query: next_query.clone(),
+                entries: Vec::new(),
+                selected: 0,
+            });
+            let _ = requests.send(Request::ListDir(next_query));
+        } else {
+            let label = std::path::Path::new(&entry.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| entry.path.clone());
+            let atom = if entry.is_image {
+                Segment::ImageRef {
+                    path: entry.path,
+                    label: Some(label),
+                }
+            } else {
+                Segment::FileRef {
+                    path: entry.path,
+                    label: Some(label),
+                }
+            };
+            self.buf.replace_at_token_with_atom(atom);
+            self.file_picker = None;
+        }
+        true
+    }
+
     fn submit_buffer(&mut self, buf: SegmentedBuffer, requests: &Sender<Request>) {
-        if buf.pastes().is_empty() {
+        if buf.pastes().is_empty() && !buf.has_attachments() {
             let text = buf.expand_for_model().unwrap_or_default();
             self.submit(text, requests);
             return;
@@ -746,6 +1058,11 @@ impl State {
         };
         let display = buf.display_summary(&self.paste_cfg, false);
         let pastes = buf.paste_records().unwrap_or_default();
+        let attachments = buf
+            .attachments()
+            .into_iter()
+            .map(|(path, is_image)| AttachmentRef { path, is_image })
+            .collect();
         if self.busy.is_some() {
             if self.queue.len() < 8 {
                 self.queue.push_back(content);
@@ -768,6 +1085,7 @@ impl State {
                 content,
                 display,
                 pastes,
+                attachments,
                 cancel,
             });
         }
@@ -792,6 +1110,28 @@ impl State {
                     event::Event::Paste(text) => {
                         if let Some(question) = &mut self.question {
                             question.insert(&text);
+                            self.dirty = true;
+                        } else if let Some(PickerModal::Setup(setup)) = &mut self.picker {
+                            setup.insert_paste(&text);
+                            self.dirty = true;
+                        } else if let Some(PickerModal::Config { form, field }) = &mut self.picker {
+                            let clean: String = text
+                                .chars()
+                                .filter(|c| !c.is_control() && !matches!(c, '\r' | '\n'))
+                                .collect();
+                            match *field {
+                                1 => form.base_url.push_str(&clean),
+                                2 => form.api_key_env.push_str(&clean),
+                                3 => form.api_key.push_str(&clean),
+                                4 => form.model_id.push_str(&clean),
+                                5 => form
+                                    .context_window
+                                    .extend(clean.chars().filter(|c| c.is_ascii_digit())),
+                                6 => form
+                                    .max_output_tokens
+                                    .extend(clean.chars().filter(|c| c.is_ascii_digit())),
+                                _ => {}
+                            }
                             self.dirty = true;
                         }
                     }
@@ -1030,6 +1370,112 @@ impl State {
                         _ => {}
                     }
                 }
+                PickerModal::Setup(setup) => match key.code {
+                    KeyCode::Char('d') if ctrl => {
+                        if let Some(cancel) = setup.fetching.take() {
+                            cancel.set();
+                        }
+                        return false;
+                    }
+                    KeyCode::Char('c') if ctrl => {
+                        if let Some(cancel) = setup.fetching.take() {
+                            cancel.set();
+                            setup.notice = Some((false, "Fetch cancelled".into()));
+                        } else {
+                            return false;
+                        }
+                    }
+                    KeyCode::Esc => {
+                        if let Some(cancel) = setup.fetching.take() {
+                            cancel.set();
+                            setup.notice = Some((false, "Fetch cancelled".into()));
+                        } else {
+                            self.picker = None;
+                        }
+                    }
+                    KeyCode::Char('f') if ctrl => setup.trigger_fetch(requests),
+                    KeyCode::Char('s') if ctrl => setup.trigger_save(requests),
+                    KeyCode::Tab => setup.field = (setup.field + 1) % SETUP_FIELDS,
+                    KeyCode::BackTab => {
+                        setup.field = (setup.field + SETUP_FIELDS - 1) % SETUP_FIELDS
+                    }
+                    KeyCode::Up => {
+                        if setup.field == 4 {
+                            let len = setup.filtered_models().len();
+                            if len > 0 && setup.model_selected > 0 {
+                                setup.model_selected -= 1;
+                            } else {
+                                setup.field = 3;
+                            }
+                        } else {
+                            setup.field = setup.field.saturating_sub(1);
+                        }
+                    }
+                    KeyCode::Down => {
+                        if setup.field == 4 {
+                            let len = setup.filtered_models().len();
+                            if len > 0 && setup.model_selected + 1 < len {
+                                setup.model_selected += 1;
+                            } else {
+                                setup.field = 5;
+                            }
+                        } else {
+                            setup.field = (setup.field + 1).min(SETUP_FIELDS - 1);
+                        }
+                    }
+                    KeyCode::Left if setup.field == 0 => setup.cycle_provider(-1),
+                    KeyCode::Right if setup.field == 0 => setup.cycle_provider(1),
+                    KeyCode::Char(' ') if setup.field == 0 => setup.cycle_provider(1),
+                    KeyCode::Enter | KeyCode::Char(' ') if setup.field == 3 => {
+                        setup.trigger_fetch(requests);
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') if setup.field == 5 => {
+                        setup.trigger_save(requests);
+                    }
+                    KeyCode::Enter => match setup.field {
+                        0..=2 => setup.field += 1,
+                        4 => {
+                            let picked = setup
+                                .filtered_models()
+                                .get(setup.model_selected)
+                                .map(|s| (*s).to_owned());
+                            if let Some(id) = picked {
+                                setup.form.model_id = id;
+                                setup.notice =
+                                    Some((false, "Model selected · press Enter to save".into()));
+                            }
+                            setup.field = 5;
+                        }
+                        _ => {}
+                    },
+                    KeyCode::Backspace => {
+                        let target = match setup.field {
+                            1 => &mut setup.form.base_url,
+                            2 => &mut setup.form.api_key,
+                            4 => {
+                                setup.model_selected = 0;
+                                setup.model_scroll = 0;
+                                &mut setup.form.model_id
+                            }
+                            _ => return true,
+                        };
+                        target.pop();
+                    }
+                    KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+                        let target = match setup.field {
+                            1 => &mut setup.form.base_url,
+                            2 => &mut setup.form.api_key,
+                            4 => {
+                                setup.model_selected = 0;
+                                setup.model_scroll = 0;
+                                &mut setup.form.model_id
+                            }
+                            _ => return true,
+                        };
+                        target.push(c);
+                    }
+                    _ => {}
+                },
             }
             return true;
         }
@@ -1375,6 +1821,9 @@ impl State {
                         });
                         return true;
                     }
+                    if self.file_picker.is_some() && self.apply_file_picker_entry(requests) {
+                        return true;
+                    }
                     let plain = self.current_plain_text();
                     if self.palette
                         && !COMMANDS.iter().any(|(name, _)| *name == plain)
@@ -1388,10 +1837,13 @@ impl State {
                     }
                     let submitted = std::mem::take(&mut self.buf);
                     self.palette = false;
+                    self.file_picker = None;
                     self.submit_buffer(submitted, requests);
                 }
                 KeyCode::Esc => {
-                    if self.palette {
+                    if self.file_picker.is_some() {
+                        self.file_picker = None;
+                    } else if self.palette {
                         self.palette = false;
                     } else if let Some(cancel) = &self.busy {
                         cancel.set();
@@ -1399,12 +1851,30 @@ impl State {
                         self.status = "Interrupted".into();
                     }
                 }
-                KeyCode::Left => self.buf.move_left(),
-                KeyCode::Right => self.buf.move_right(),
-                KeyCode::Home => self.buf.home(),
-                KeyCode::End => self.buf.end(),
-                KeyCode::Backspace => self.buf.delete_back(),
-                KeyCode::Delete => self.buf.delete_forward(),
+                KeyCode::Left => {
+                    self.buf.move_left();
+                    self.sync_file_picker(requests);
+                }
+                KeyCode::Right => {
+                    self.buf.move_right();
+                    self.sync_file_picker(requests);
+                }
+                KeyCode::Home => {
+                    self.buf.home();
+                    self.sync_file_picker(requests);
+                }
+                KeyCode::End => {
+                    self.buf.end();
+                    self.sync_file_picker(requests);
+                }
+                KeyCode::Backspace => {
+                    self.buf.delete_back();
+                    self.sync_file_picker(requests);
+                }
+                KeyCode::Delete => {
+                    self.buf.delete_forward();
+                    self.sync_file_picker(requests);
+                }
                 KeyCode::PageUp => {
                     self.scroll = (self.scroll + 10).min(self.max_scroll.get().max(10_000));
                 }
@@ -1413,6 +1883,16 @@ impl State {
                     self.scroll = (self.scroll + 1).min(self.max_scroll.get().max(10_000));
                 }
                 KeyCode::Down if shift => self.scroll = self.scroll.saturating_sub(1),
+                KeyCode::Up if self.file_picker.is_some() => {
+                    if let Some(fp) = &mut self.file_picker {
+                        fp.selected = fp.selected.saturating_sub(1);
+                    }
+                }
+                KeyCode::Down if self.file_picker.is_some() => {
+                    if let Some(fp) = &mut self.file_picker {
+                        fp.selected = (fp.selected + 1).min(fp.entries.len().saturating_sub(1));
+                    }
+                }
                 KeyCode::Up if self.palette => self.selection = self.selection.saturating_sub(1),
                 KeyCode::Down if self.palette => {
                     let plain = self.current_plain_text();
@@ -1436,6 +1916,9 @@ impl State {
                     let name = PERMISSION_MODES[self.mode].0;
                     let _ = requests.send(Request::Slash(format!("/mode {name}")));
                 }
+                KeyCode::Tab if self.file_picker.is_some() => {
+                    self.apply_file_picker_entry(requests);
+                }
                 KeyCode::Tab if self.palette => {
                     let plain = self.current_plain_text();
                     if let Some((name, _)) = palette(&plain).get(self.selection) {
@@ -1450,6 +1933,7 @@ impl State {
                         && plain.starts_with('/')
                         && !plain.contains(char::is_whitespace);
                     self.selection = 0;
+                    self.sync_file_picker(requests);
                 }
                 _ => {}
             }
@@ -1537,7 +2021,11 @@ pub fn run(
                 state.compaction = None;
                 state.dirty = true;
             }
-            if (state.busy.is_some() || state.compaction.is_some())
+            let setup_fetching = matches!(
+                state.picker,
+                Some(PickerModal::Setup(ref setup)) if setup.fetching.is_some()
+            );
+            if (state.busy.is_some() || state.compaction.is_some() || setup_fetching)
                 && last_draw.elapsed() >= Duration::from_millis(90)
             {
                 state.anim_tick = state.anim_tick.wrapping_add(1);
@@ -1562,6 +2050,7 @@ pub fn run(
                 || state.busy.is_some()
                 || state.dirty
                 || state.startup.is_some()
+                || setup_fetching
             {
                 16
             } else {
@@ -2647,6 +3136,70 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
                 .collect();
             modal(frame, popup, " Commands ", lines, theme);
         }
+    } else if let Some(fp) = &state.file_picker {
+        let count = usize::from(area.height.saturating_sub(6))
+            .clamp(1, 8)
+            .min(fp.entries.len().max(1));
+        let height = count as u16 + 2;
+        let popup = Rect {
+            x: area.x + 1,
+            y: input.y.saturating_sub(height),
+            width: area.width.saturating_sub(2).min(68),
+            height,
+        };
+        let title = if fp.query.is_empty() {
+            " Attach file · @ ".to_owned()
+        } else {
+            format!(" Attach file · @{} ", fp.query)
+        };
+        let lines = if fp.entries.is_empty() {
+            vec![Line::styled(
+                "  (no matching files)",
+                Style::default().fg(theme.muted),
+            )]
+        } else {
+            let start = fp.selected.saturating_sub(count.saturating_sub(1));
+            fp.entries
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(count)
+                .map(|(i, entry)| {
+                    let active = i == fp.selected;
+                    let arrow = if active {
+                        if theme.ascii { ">" } else { "›" }
+                    } else {
+                        " "
+                    };
+                    let name = if entry.is_dir {
+                        format!("{}/", entry.path)
+                    } else {
+                        entry.path.clone()
+                    };
+                    let tag = if entry.is_dir {
+                        "dir".to_owned()
+                    } else if entry.is_image {
+                        "img".to_owned()
+                    } else {
+                        format_size(entry.size as usize)
+                    };
+                    Line::from(vec![
+                        Span::styled(
+                            format!("{arrow} {name}"),
+                            Style::default().fg(if active {
+                                theme.purple
+                            } else if entry.is_dir {
+                                theme.cyan
+                            } else {
+                                Color::Reset
+                            }),
+                        ),
+                        Span::styled(format!("  {tag}"), Style::default().fg(theme.muted)),
+                    ])
+                })
+                .collect()
+        };
+        modal(frame, popup, &title, lines, theme);
     }
     if let Some(sessions) = &state.sessions {
         let popup = center(area, 76, 20);
@@ -3020,6 +3573,9 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
                     theme,
                 );
             }
+            PickerModal::Setup(setup) => {
+                draw_setup(frame, area, setup, state.anim_tick, theme);
+            }
         }
     }
     if let Some(started) = state.startup {
@@ -3031,6 +3587,326 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
 }
 
 const STARTUP_DURATION: Duration = Duration::from_millis(750);
+
+fn draw_setup(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    setup: &SetupState,
+    anim_tick: usize,
+    theme: Theme,
+) {
+    let filtered = setup.filtered_models();
+    let max_list_rows = usize::from(area.height.saturating_sub(18)).clamp(3, 8);
+    let list_rows = if setup.models.is_empty() {
+        0
+    } else if filtered.is_empty() {
+        1
+    } else {
+        filtered.len().min(max_list_rows)
+    };
+    let popup_h = (15 + list_rows as u16 + u16::from(setup.notice.is_some()))
+        .min(area.height.saturating_sub(1));
+    let popup = center(area, 76, popup_h);
+    let inner_w = usize::from(popup.width.saturating_sub(4));
+    let val_w = inner_w.saturating_sub(14).max(12);
+
+    let clip_tail = |text: &str, max_w: usize| -> String {
+        if text.chars().count() <= max_w {
+            return text.to_owned();
+        }
+        let keep = max_w.saturating_sub(1);
+        let tail: String = text
+            .chars()
+            .rev()
+            .take(keep)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if theme.ascii {
+            format!(".{tail}")
+        } else {
+            format!("…{tail}")
+        }
+    };
+
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::styled(
+            "Configure your provider, API key, and model (Esc to skip).",
+            Style::default().fg(theme.muted),
+        ),
+        Line::default(),
+    ];
+
+    // 0: Provider
+    let p_active = setup.field == 0;
+    let p_arrow = if p_active {
+        if theme.ascii { ">" } else { "›" }
+    } else {
+        " "
+    };
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("{p_arrow} {:<10} ", "Provider"),
+            Style::default()
+                .fg(if p_active { theme.purple } else { theme.muted })
+                .add_modifier(if p_active {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ),
+        Span::styled(
+            if p_active {
+                format!("< {} >", setup.form.provider_type)
+            } else {
+                setup.form.provider_type.clone()
+            },
+            Style::default().fg(if p_active { Color::White } else { Color::Reset }),
+        ),
+    ]));
+
+    // 1: Base URL
+    let u_active = setup.field == 1;
+    let u_arrow = if u_active {
+        if theme.ascii { ">" } else { "›" }
+    } else {
+        " "
+    };
+    let url_display = clip_tail(&setup.form.base_url, val_w.saturating_sub(1));
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("{u_arrow} {:<10} ", "Base URL"),
+            Style::default()
+                .fg(if u_active { theme.purple } else { theme.muted })
+                .add_modifier(if u_active {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ),
+        Span::styled(
+            format!("{url_display}{}", if u_active { "_" } else { "" }),
+            Style::default().fg(if u_active { Color::White } else { Color::Reset }),
+        ),
+    ]));
+
+    // 2: API Key
+    let k_active = setup.field == 2;
+    let k_arrow = if k_active {
+        if theme.ascii { ">" } else { "›" }
+    } else {
+        " "
+    };
+    let mask_char = if theme.ascii { '*' } else { '•' };
+    let key_display = if !setup.form.api_key.is_empty() {
+        mask_char.to_string().repeat(
+            setup
+                .form
+                .api_key
+                .chars()
+                .count()
+                .min(val_w.saturating_sub(1)),
+        )
+    } else if setup.form.has_key {
+        "(saved — leave blank to keep)".into()
+    } else if is_local_url(&setup.form.base_url) {
+        "(optional for local endpoint)".into()
+    } else {
+        "(paste or type key)".into()
+    };
+    let key_muted = setup.form.api_key.is_empty();
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("{k_arrow} {:<10} ", "API Key"),
+            Style::default()
+                .fg(if k_active { theme.purple } else { theme.muted })
+                .add_modifier(if k_active {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ),
+        Span::styled(
+            format!("{key_display}{}", if k_active { "_" } else { "" }),
+            Style::default().fg(if k_active && !key_muted {
+                Color::White
+            } else if key_muted {
+                theme.muted
+            } else {
+                Color::Reset
+            }),
+        ),
+    ]));
+
+    // 3: Fetch Models button
+    let f_active = setup.field == 3;
+    let f_arrow = if f_active {
+        if theme.ascii { ">" } else { "›" }
+    } else {
+        " "
+    };
+    let fetch_label = if setup.fetching.is_some() {
+        let frames: &[&str] = if theme.ascii {
+            &["|", "/", "-", "\\"]
+        } else {
+            &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+        };
+        let spin = frames[(anim_tick / 2) % frames.len()];
+        format!("[ {spin} Fetching /models… ]")
+    } else {
+        "[ Fetch models ]".to_owned()
+    };
+    lines.push(Line::from(vec![
+        Span::styled(format!("{f_arrow} {:<10} ", ""), Style::default()),
+        Span::styled(
+            fetch_label,
+            Style::default()
+                .fg(if f_active {
+                    theme.purple
+                } else if setup.fetching.is_some() {
+                    theme.amber
+                } else {
+                    Color::Reset
+                })
+                .add_modifier(if f_active {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ),
+        Span::styled("  Ctrl+F", Style::default().fg(theme.muted)),
+    ]));
+
+    // 4: Model input + fetched list
+    let m_active = setup.field == 4;
+    let m_arrow = if m_active {
+        if theme.ascii { ">" } else { "›" }
+    } else {
+        " "
+    };
+    let model_display = clip_tail(&setup.form.model_id, val_w.saturating_sub(1));
+    let model_hint = if !setup.models.is_empty() {
+        format!("  ({}/{})", filtered.len(), setup.models.len())
+    } else {
+        String::new()
+    };
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("{m_arrow} {:<10} ", "Model"),
+            Style::default()
+                .fg(if m_active { theme.purple } else { theme.muted })
+                .add_modifier(if m_active {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ),
+        Span::styled(
+            format!("{model_display}{}", if m_active { "_" } else { "" }),
+            Style::default().fg(if m_active { Color::White } else { Color::Reset }),
+        ),
+        Span::styled(model_hint, Style::default().fg(theme.muted)),
+    ]));
+
+    if !setup.models.is_empty() {
+        if filtered.is_empty() {
+            lines.push(Line::styled(
+                "              (no fetched models match filter)",
+                Style::default().fg(theme.muted),
+            ));
+        } else {
+            let sel = setup.model_selected.min(filtered.len() - 1);
+            let mut scroll = setup.model_scroll;
+            if sel < scroll {
+                scroll = sel;
+            } else if sel >= scroll + max_list_rows {
+                scroll = sel + 1 - max_list_rows;
+            }
+            let end = (scroll + max_list_rows).min(filtered.len());
+            for (idx, model_id) in filtered[scroll..end].iter().enumerate() {
+                let real_idx = scroll + idx;
+                let selected = real_idx == sel;
+                let mark = if selected {
+                    if theme.ascii { ">" } else { "›" }
+                } else {
+                    " "
+                };
+                let label = clip_tail(model_id, inner_w.saturating_sub(16).max(10));
+                lines.push(Line::from(vec![
+                    Span::styled("              ", Style::default()),
+                    Span::styled(
+                        format!("{mark} {label}"),
+                        if selected && m_active {
+                            Style::default()
+                                .fg(theme.purple)
+                                .add_modifier(Modifier::BOLD)
+                        } else if selected {
+                            Style::default().fg(Color::White)
+                        } else {
+                            Style::default().fg(theme.muted)
+                        },
+                    ),
+                ]));
+            }
+        }
+    }
+
+    if let Some((is_err, msg)) = &setup.notice {
+        let color = if *is_err {
+            theme.red
+        } else if setup.fetching.is_some() || setup.saving {
+            theme.amber
+        } else {
+            theme.green
+        };
+        lines.push(Line::styled(
+            format!("  {}", clip_tail(msg, inner_w.saturating_sub(2))),
+            Style::default().fg(color),
+        ));
+    }
+
+    lines.push(Line::default());
+
+    // 5: Save & Start button
+    let s_active = setup.field == 5;
+    let s_arrow = if s_active {
+        if theme.ascii { ">" } else { "›" }
+    } else {
+        " "
+    };
+    let save_label = if setup.saving {
+        "[ Saving… ]"
+    } else {
+        "[ Save & Start ]"
+    };
+    lines.push(Line::from(vec![
+        Span::styled(format!("{s_arrow} {:<10} ", ""), Style::default()),
+        Span::styled(
+            save_label,
+            Style::default()
+                .fg(if s_active { theme.green } else { Color::Reset })
+                .add_modifier(if s_active {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        ),
+        Span::styled("  Ctrl+S", Style::default().fg(theme.muted)),
+    ]));
+
+    lines.push(Line::default());
+    lines.push(Line::styled(
+        "↑↓/Tab move · ←→ provider · Ctrl+F fetch · Ctrl+S save · Esc skip",
+        Style::default().fg(theme.muted),
+    ));
+    lines.push(Line::styled(
+        "API key saves privately to credentials.env (never config.toml).",
+        Style::default().fg(theme.muted),
+    ));
+
+    modal(frame, popup, " First-time setup · Zyra ", lines, theme);
+}
 
 fn draw_startup(frame: &mut ratatui::Frame, area: Rect, elapsed: Duration, theme: Theme) {
     if area.width < 20 || area.height < 11 || elapsed >= STARTUP_DURATION {
@@ -4294,5 +5170,204 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(scrolled.contains("↑3") || scrolled.contains("Up 3"));
+    }
+
+    #[test]
+    fn first_setup_modal_pastes_fetches_selects_and_saves() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 28)).unwrap();
+        let (req_tx, req_rx) = std::sync::mpsc::channel();
+        let (app_tx, _app_rx) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        let form = ConfigForm {
+            provider_name: "default".into(),
+            provider_type: "openai-compatible".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            api_key_env: "OPENAI_API_KEY".into(),
+            api_key: String::new(),
+            has_key: false,
+            model_alias: "default".into(),
+            model_id: String::new(),
+            context_window: "32768".into(),
+            max_output_tokens: "4096".into(),
+        };
+        assert!(state.event(Event::SetupModal(form), &req_tx));
+        // Clear default URL and paste local mock URL
+        if let Some(PickerModal::Setup(setup)) = &mut state.picker {
+            setup.form.base_url.clear();
+        }
+        state.handle_batch(
+            vec![event::Event::Paste("http://127.0.0.1:9999/v1\n".into())],
+            true,
+            &req_tx,
+            &app_tx,
+        );
+        // Move to API Key field and paste dummy key
+        state.key(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            &req_tx,
+            &app_tx,
+        );
+        state.handle_batch(
+            vec![event::Event::Paste("fixture-dummy-key".into())],
+            true,
+            &req_tx,
+            &app_tx,
+        );
+        // Render and verify key is masked (not leaked on screen)
+        let theme = Theme::load();
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("First-time setup"));
+        assert!(rendered.contains("http://127.0.0.1:9999/v1"));
+        assert!(!rendered.contains("fixture-dummy-key"));
+        // Trigger fetch with Ctrl+F
+        state.key(
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            &req_tx,
+            &app_tx,
+        );
+        assert!(matches!(
+            req_rx.try_recv().unwrap(),
+            Request::FetchSetupModels { .. }
+        ));
+        // Simulate fetched models arriving
+        state.event(
+            Event::SetupModels(Ok(vec![
+                "alpha-coder".into(),
+                "beta-fast".into(),
+                "gamma-reasoner".into(),
+            ])),
+            &req_tx,
+        );
+        // Focus should jump to Model field; select second model and confirm
+        state.key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &req_tx,
+            &app_tx,
+        );
+        state.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &req_tx,
+            &app_tx,
+        );
+        // Now focused on Save & Start; verify list renders on narrow terminal too
+        let mut narrow = Terminal::new(TestBackend::new(44, 20)).unwrap();
+        narrow.draw(|frame| draw(frame, &state, theme)).unwrap();
+        // Save with Enter
+        state.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &req_tx,
+            &app_tx,
+        );
+        let saved = match req_rx.try_recv().unwrap() {
+            Request::SaveSetup(form) => form,
+            _ => panic!("expected Request::SaveSetup"),
+        };
+        assert_eq!(saved.base_url, "http://127.0.0.1:9999/v1");
+        assert_eq!(saved.api_key, "fixture-dummy-key");
+        assert_eq!(saved.model_id, "beta-fast");
+        // Worker confirms save -> modal closes
+        state.event(Event::SetupResult(Ok("beta-fast".into())), &req_tx);
+        assert!(state.picker.is_none());
+        assert!(state.status.contains("beta-fast"));
+    }
+
+    #[test]
+    fn at_file_picker_drills_into_dir_and_attaches_files() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let (req_tx, req_rx) = std::sync::mpsc::channel();
+        let (app_tx, _app_rx) = std::sync::mpsc::channel();
+        let mut state = State::default();
+
+        // Type "check @"
+        for ch in "check @".chars() {
+            state.key(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                &req_tx,
+                &app_tx,
+            );
+        }
+        assert!(matches!(req_rx.try_recv().unwrap(), Request::ListDir(q) if q.is_empty()));
+        state.event(
+            Event::FileList {
+                query: String::new(),
+                entries: vec![
+                    FileEntry {
+                        path: "src".into(),
+                        is_dir: true,
+                        is_image: false,
+                        size: 0,
+                    },
+                    FileEntry {
+                        path: "shot.png".into(),
+                        is_dir: false,
+                        is_image: true,
+                        size: 1234,
+                    },
+                ],
+            },
+            &req_tx,
+        );
+        let theme = Theme::load();
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("Attach file"));
+        assert!(rendered.contains("src/"));
+        assert!(rendered.contains("shot.png"));
+
+        // Enter on directory drills into src/
+        state.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &req_tx,
+            &app_tx,
+        );
+        assert!(matches!(req_rx.try_recv().unwrap(), Request::ListDir(q) if q == "src/"));
+        state.event(
+            Event::FileList {
+                query: "src/".into(),
+                entries: vec![FileEntry {
+                    path: "src/lib.rs".into(),
+                    is_dir: false,
+                    is_image: false,
+                    size: 512,
+                }],
+            },
+            &req_tx,
+        );
+        // Enter on file attaches FileRef pill and closes picker
+        state.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &req_tx,
+            &app_tx,
+        );
+        assert!(state.file_picker.is_none());
+        assert_eq!(state.buf.attachments(), vec![("src/lib.rs".into(), false)]);
+
+        // Submitting sends PromptWithPaste carrying the attachment
+        state.key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &req_tx,
+            &app_tx,
+        );
+        match req_rx.try_recv().unwrap() {
+            Request::PromptWithPaste { attachments, .. } => {
+                assert_eq!(attachments.len(), 1);
+                assert_eq!(attachments[0].path, "src/lib.rs");
+                assert!(!attachments[0].is_image);
+            }
+            _ => panic!("expected Request::PromptWithPaste with attachment"),
+        }
     }
 }

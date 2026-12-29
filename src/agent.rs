@@ -3,7 +3,7 @@ use crate::{
     provider::{Backend, Failure, Notice},
     store::{ContextCheckpoint, Session, Store, id},
     tools::{Dispatcher, diff, schemas},
-    wire::{Cancel, Message, Usage},
+    wire::{Attachment, Cancel, Message, Usage, base64_encode},
     workspace::{Workspace, preview},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -21,20 +21,41 @@ pub(crate) const MAX_ANSWER_BYTES: usize = 8_000;
 const PROGRESS_MARKER: &str = "[[progress]] ";
 const PROGRESS_GUIDANCE: &str = "When useful, share a concrete action or finding, such as 'Found the server entry point'. Start the response with short public status lines beginning with [[progress]] followed by a space. Write the update directly in the user's language, without a Thinking label. Each line replaces the last and is not part of the answer. Put regular answer text after the status lines. Never share private reasoning.";
 
+#[derive(Clone, Debug)]
+pub struct FileEntry {
+    pub path: String,
+    pub is_dir: bool,
+    pub is_image: bool,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct AttachmentRef {
+    pub path: String,
+    pub is_image: bool,
+}
+
 pub enum Request {
     Prompt(String, Cancel),
     PromptWithPaste {
         content: String,
         display: String,
         pastes: Vec<crate::paste::PersistedPaste>,
+        attachments: Vec<AttachmentRef>,
         cancel: Cancel,
     },
     Continue(Cancel),
     RunSkill(String, Cancel),
     Slash(String),
+    ListDir(String),
     Draft(String),
     Select(String),
     SaveConfig(ConfigForm),
+    FetchSetupModels {
+        form: ConfigForm,
+        cancel: Cancel,
+    },
+    SaveSetup(ConfigForm),
 }
 
 #[derive(Clone, Debug)]
@@ -84,11 +105,24 @@ pub enum Event {
         reply: Sender<Option<String>>,
     },
     Sessions(Vec<Session>),
+    FileList {
+        query: String,
+        entries: Vec<FileEntry>,
+    },
+    Attach {
+        path: String,
+        is_image: bool,
+        label: String,
+    },
+    JobStartedTurn(Cancel),
     Models {
         models: Vec<ModelInfo>,
         thinking: String,
     },
     ConfigModal(ConfigForm),
+    SetupModal(ConfigForm),
+    SetupModels(std::result::Result<Vec<String>, String>),
+    SetupResult(std::result::Result<String, String>),
     Thinking(String),
     Usage {
         input: i64,
@@ -145,6 +179,9 @@ struct Worker {
     lsp: crate::lsp::Manager,
     index: crate::index::Index,
     jobs: crate::process::BackgroundJobs,
+    job_done_tx: Sender<crate::process::JobDone>,
+    job_done_rx: Receiver<crate::process::JobDone>,
+    interactive: bool,
     project_rules: String,
     workspace_memory: String,
     compressed: bool,
@@ -218,6 +255,7 @@ impl Worker {
             .parent()
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
+        let (job_done_tx, job_done_rx) = std::sync::mpsc::channel();
         let mut worker = Self {
             workspace,
             config,
@@ -237,6 +275,9 @@ impl Worker {
             lsp: crate::lsp::Manager::default(),
             index: crate::index::Index::default(),
             jobs: crate::process::BackgroundJobs::default(),
+            job_done_tx,
+            job_done_rx,
+            interactive: launch.interactive,
             project_rules,
             workspace_memory: String::new(),
             compressed: true,
@@ -245,6 +286,10 @@ impl Worker {
             approvals,
         };
         worker.select(&session, launch.model.as_deref())?;
+        if launch.interactive && crate::config::needs_first_setup(&worker.config_path) {
+            let form = worker.current_config_form();
+            worker.send(Event::SetupModal(form));
+        }
         if launch.interactive && worker.config.updates.check_on_start {
             let events = worker.events.clone();
             let install = worker.config.updates.auto_install;
@@ -333,13 +378,27 @@ impl Worker {
     }
 
     fn listen(&mut self, requests: Receiver<Request>) -> Result<()> {
-        while let Ok(request) = requests.recv() {
+        loop {
+            if self.interactive {
+                while let Ok(done) = self.job_done_rx.try_recv() {
+                    self.handle_job_done(done);
+                }
+            }
+            let request = match requests.recv_timeout(Duration::from_millis(100)) {
+                Ok(req) => req,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
             let (result, done) = match request {
-                Request::Prompt(text, cancel) => (self.prompt(text, None, &cancel), true),
+                Request::Prompt(text, cancel) => (
+                    self.prompt_with_attachments(text, None, vec![], &cancel),
+                    true,
+                ),
                 Request::PromptWithPaste {
                     content,
                     display,
                     pastes,
+                    attachments,
                     cancel,
                 } => {
                     if self.config.tui.paste.persist_history {
@@ -350,11 +409,34 @@ impl Worker {
                             self.send(Event::Pastes(all));
                         }
                     }
-                    (self.prompt(content, Some(display), &cancel), true)
+                    match self.resolve_attachments(&attachments) {
+                        Ok((extra_text, resolved_atts)) => {
+                            let full = if extra_text.is_empty() {
+                                content
+                            } else {
+                                format!("{content}\n\n{extra_text}")
+                            };
+                            (
+                                self.prompt_with_attachments(
+                                    full,
+                                    Some(display),
+                                    resolved_atts,
+                                    &cancel,
+                                ),
+                                true,
+                            )
+                        }
+                        Err(err) => (Err(err), true),
+                    }
                 }
                 Request::Continue(cancel) => (self.resume_turn(&cancel), true),
                 Request::RunSkill(input, cancel) => (self.run_skill(&input, &cancel), true),
                 Request::Slash(command) => (self.slash(&command), false),
+                Request::ListDir(query) => {
+                    let entries = self.list_dir_entries(&query);
+                    self.send(Event::FileList { query, entries });
+                    (Ok(()), false)
+                }
                 Request::Draft(draft) => (
                     self.store
                         .draft(&self.session, &redact(draft, &self.secrets)),
@@ -362,6 +444,14 @@ impl Worker {
                 ),
                 Request::Select(session) => (self.select(&session, None), false),
                 Request::SaveConfig(form) => (self.save_config(form), false),
+                Request::FetchSetupModels { form, cancel } => {
+                    self.fetch_setup_models(form, cancel);
+                    (Ok(()), false)
+                }
+                Request::SaveSetup(form) => {
+                    self.save_setup(form);
+                    (Ok(()), false)
+                }
             };
             if let Err(error) = result {
                 self.send(Event::Reset);
@@ -372,6 +462,51 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    fn handle_job_done(&mut self, done: crate::process::JobDone) {
+        let stdout = redact(done.stdout, &self.secrets);
+        let stderr = redact(done.stderr, &self.secrets);
+        let raw_id = self.store.save_output(&self.session, &stdout, &stderr).ok();
+        let exit_str = done
+            .exit_code
+            .map_or_else(|| done.status.clone(), |c| format!("exit {c}"));
+        let elapsed_s = (done.elapsed_ms as f64) / 1000.0;
+        let display = format!(
+            "Task {} finished · {} · {:.1}s · {}",
+            done.id, exit_str, elapsed_s, done.label
+        );
+        self.send(Event::Status(display.clone()));
+        let mut notice = format!(
+            "[Background task finished]\nid: {}\ncommand: {}\nstatus: {}\ntimeout_ms: {}\nelapsed_ms: {}",
+            done.id, done.label, exit_str, done.timeout_ms, done.elapsed_ms
+        );
+        if let Some(raw_id) = &raw_id {
+            notice.push_str(&format!("\nraw_output_id: {raw_id}"));
+        }
+        if let Some(err) = &done.error {
+            notice.push_str(&format!("\nerror: {}", redact(err.clone(), &self.secrets)));
+        }
+        let out_summary = crate::process::summarize(&stdout, self.compressed, 4_000);
+        let err_summary = crate::process::summarize(&stderr, self.compressed, 4_000);
+        let out_text = out_summary["text"].as_str().unwrap_or_default();
+        let err_text = err_summary["text"].as_str().unwrap_or_default();
+        if !out_text.is_empty() {
+            notice.push_str(&format!("\nstdout:\n{out_text}"));
+        }
+        if !err_text.is_empty() {
+            notice.push_str(&format!("\nstderr:\n{err_text}"));
+        }
+        notice.push_str(
+            "\n\nBriefly tell the user this background task finished and summarize the result. Continue if follow-up work is needed.",
+        );
+        let cancel = Cancel::default();
+        self.send(Event::JobStartedTurn(cancel.clone()));
+        if let Err(error) = self.prompt_with_attachments(notice, Some(display), vec![], &cancel) {
+            self.send(Event::Reset);
+            self.send(Event::Error(redact(error.to_string(), &self.secrets)));
+        }
+        self.send(Event::Done);
     }
 
     fn record(&mut self, turn: &str, message: Message, usage: Usage) -> Result<()> {
@@ -388,11 +523,21 @@ impl Worker {
     }
 
     fn prompt(&mut self, text: String, display: Option<String>, cancel: &Cancel) -> Result<()> {
+        self.prompt_with_attachments(text, display, vec![], cancel)
+    }
+
+    fn prompt_with_attachments(
+        &mut self,
+        text: String,
+        display: Option<String>,
+        attachments: Vec<Attachment>,
+        cancel: &Cancel,
+    ) -> Result<()> {
         cancel.check()?;
         self.recover_pending()?;
         let text = redact(text, &self.secrets);
         ensure!(
-            !text.trim().is_empty() && text.len() <= 16 * 1024 * 1024,
+            (!text.trim().is_empty() || !attachments.is_empty()) && text.len() <= 16 * 1024 * 1024,
             "prompt is empty or too large"
         );
         let turn = id();
@@ -405,11 +550,9 @@ impl Worker {
             .next()
             .unwrap_or("New session")
             .to_owned();
-        self.record(
-            &turn,
-            Message::with_display("user", text.trim(), redacted_display),
-            Usage::default(),
-        )?;
+        let mut message = Message::with_display("user", text.trim(), redacted_display);
+        message.attachments = attachments;
+        self.record(&turn, message, Usage::default())?;
         if first && self.store.session(&self.session)?.title == "New session" {
             let generated = generate_title(&title_source);
             self.store.rename(&self.session, &generated)?;
@@ -681,6 +824,8 @@ impl Worker {
                         language_servers: &self.config.lsp,
                         mcp_servers: &self.config.mcp,
                         mcp: &mut self.mcp,
+                        jobs: &mut self.jobs,
+                        job_notify: Some(self.job_done_tx.clone()),
                         web_search: self.config.web_search.as_ref(),
                         approve: &mut approve,
                         ask: &mut ask,
@@ -907,13 +1052,41 @@ impl Worker {
                 self.index.refresh(&self.workspace, &Cancel::default())?;
                 serde_json::to_string_pretty(&self.index.dependencies(arg))?
             }
+            "/attach" | "/image" => {
+                let raw = arg.trim().trim_matches('"').trim_matches('\'');
+                ensure!(!raw.is_empty(), "usage: {command} <path>");
+                let (display_path, is_image) = self.inspect_attachment(raw, command == "/image")?;
+                let label = std::path::Path::new(&display_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| display_path.clone());
+                self.send(Event::Attach {
+                    path: display_path.clone(),
+                    is_image,
+                    label,
+                });
+                format!(
+                    "Attached {} · {display_path}",
+                    if is_image { "image" } else { "file" }
+                )
+            }
             "/bg" => {
                 ensure!(
                     self.mode != Mode::Plan,
                     "plan mode blocks background commands"
                 );
-                let mut parts = arg.split_whitespace();
-                let program = parts.next().context("usage: /bg <program> [args...]")?;
+                let mut parts = arg.split_whitespace().peekable();
+                let mut timeout_ms: u64 = 300_000;
+                if parts.peek() == Some(&"--timeout") {
+                    parts.next();
+                    let raw_t = parts
+                        .next()
+                        .context("usage: /bg [--timeout <ms|Ns|Nm>] <program> [args...]")?;
+                    timeout_ms = parse_timeout_arg(raw_t)?;
+                }
+                let program = parts
+                    .next()
+                    .context("usage: /bg [--timeout <ms|Ns|Nm>] <program> [args...]")?;
                 let args: Vec<&str> = parts.collect();
                 crate::process::validate_program(
                     program,
@@ -928,7 +1101,7 @@ impl Worker {
                             .iter()
                             .any(|name| name.eq_ignore_ascii_case(program)));
                 if !allowed {
-                    let preview = json!({"background": true, "program": program, "args": args});
+                    let preview = json!({"background": true, "program": program, "args": args, "timeout_ms": timeout_ms});
                     ensure!(
                         awaiting_approval(
                             &self.events,
@@ -939,12 +1112,14 @@ impl Worker {
                         "background command approval denied"
                     );
                 }
-                let id = self.jobs.start(
-                    json!({"program": program, "args": args}),
+                let id = self.jobs.start_notified(
+                    json!({"program": program, "args": args, "timeout_ms": timeout_ms}),
                     self.workspace.root().to_path_buf(),
                     self.config.process_policy.clone(),
+                    timeout_ms,
+                    Some(self.job_done_tx.clone()),
                 )?;
-                format!("Started background job {id}")
+                format!("Started background task {id} (timeout {timeout_ms} ms)")
             }
             "/jobs" => serde_json::to_string_pretty(&self.jobs.list())?,
             "/job" => {
@@ -1281,6 +1456,11 @@ impl Worker {
                     format!("Model · {}", self.model)
                 }
             }
+            "/setup" => {
+                let form = self.current_config_form();
+                self.send(Event::SetupModal(form));
+                return Ok(());
+            }
             "/config" => {
                 let (sub, rest) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
                 let rest = rest.trim();
@@ -1601,6 +1781,197 @@ impl Worker {
         }
     }
 
+    fn fetch_setup_models(&self, form: ConfigForm, cancel: Cancel) {
+        let events = self.events.clone();
+        let mut secrets = self.secrets.clone();
+        let transient_key = form.api_key.trim().to_owned();
+        if !transient_key.is_empty() {
+            secrets.push(transient_key.clone());
+        }
+        let base_url = form.base_url.trim().trim_end_matches('/').to_owned();
+        let kind = provider_kind_from_str(&form.provider_type);
+        let fallback_key = if transient_key.is_empty() && !form.api_key_env.trim().is_empty() {
+            std::env::var(form.api_key_env.trim())
+                .ok()
+                .filter(|v| !v.is_empty())
+        } else {
+            None
+        };
+        if !transient_key.is_empty()
+            && let Some(k) = &fallback_key
+        {
+            secrets.push(k.clone());
+        }
+        std::thread::Builder::new()
+            .name("zyra-setup-fetch".into())
+            .spawn(move || {
+                let result = (|| -> std::result::Result<Vec<String>, String> {
+                    if !base_url.starts_with("https://") && !base_url.starts_with("http://") {
+                        return Err("Base URL must start with http:// or https://".into());
+                    }
+                    let provider = crate::config::Provider {
+                        kind,
+                        base_url,
+                        api_key_env: None,
+                        headers: std::collections::BTreeMap::new(),
+                        proxy: None,
+                    };
+                    let retry = crate::config::Retry {
+                        connect_timeout_ms: 10_000,
+                        stream_idle_timeout_ms: 15_000,
+                        budget_ms: 15_000,
+                        ..crate::config::Retry::default()
+                    };
+                    let backend = Backend::new(&provider, &retry)
+                        .map_err(|e| redact(e.to_string(), &secrets))?;
+                    let key_ref = if !transient_key.is_empty() {
+                        Some(transient_key.as_str())
+                    } else {
+                        fallback_key.as_deref()
+                    };
+                    backend
+                        .fetch_models_with_key(key_ref, &cancel)
+                        .map_err(|e| redact(e.to_string(), &secrets))
+                })();
+                let _ = events.send(Event::SetupModels(result));
+            })
+            .ok();
+    }
+
+    fn save_setup(&mut self, form: ConfigForm) {
+        let transient_key = form.api_key.trim().to_owned();
+        match self.apply_setup(form) {
+            Ok(model_id) => {
+                self.send(Event::SetupResult(Ok(model_id)));
+            }
+            Err(error) => {
+                let mut secrets = self.secrets.clone();
+                if !transient_key.is_empty() {
+                    secrets.push(transient_key);
+                }
+                let msg = redact(error.to_string(), &secrets);
+                self.send(Event::SetupResult(Err(msg)));
+            }
+        }
+    }
+
+    fn apply_setup(&mut self, form: ConfigForm) -> Result<String> {
+        let base_url = form.base_url.trim().trim_end_matches('/').to_owned();
+        let parsed = reqwest::Url::parse(&base_url).map_err(|_| anyhow::anyhow!("invalid URL"))?;
+        ensure!(
+            matches!(parsed.scheme(), "https" | "http")
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.query().is_none()
+                && parsed.fragment().is_none(),
+            "base URL must be HTTP(S) without credentials, query or fragment"
+        );
+        let model_id = form.model_id.trim().to_owned();
+        ensure!(!model_id.is_empty(), "please select or enter a model ID");
+        let kind = provider_kind_from_str(&form.provider_type);
+        let ctx = form
+            .context_window
+            .trim()
+            .parse::<usize>()
+            .context("context window must be a positive integer")?;
+        let max_out = form
+            .max_output_tokens
+            .trim()
+            .parse::<usize>()
+            .context("max output tokens must be a positive integer")?;
+        ensure!(ctx >= 512, "context window must be at least 512");
+        ensure!(
+            max_out >= 64 && max_out < ctx,
+            "max output tokens must be >= 64 and less than context window"
+        );
+        let raw_key = form.api_key.trim();
+        let existing_env = form.api_key_env.trim();
+        let api_key_env = if !raw_key.is_empty() {
+            let derived = default_api_key_env(kind, &parsed);
+            let is_mismatched_default = existing_env == "OPENAI_API_KEY"
+                && parsed.host_str() != Some("api.openai.com")
+                && !form.has_key;
+            let target_env = if !existing_env.is_empty()
+                && !is_mismatched_default
+                && crate::config::valid_env_name(existing_env)
+            {
+                existing_env.to_owned()
+            } else {
+                derived.to_owned()
+            };
+            Config::save_user_env_key(&self.config_path, &target_env, raw_key)?;
+            Some(target_env)
+        } else if form.has_key
+            && !existing_env.is_empty()
+            && crate::config::valid_env_name(existing_env)
+        {
+            Some(existing_env.to_owned())
+        } else {
+            None
+        };
+        let provider_name = if form.provider_name.trim().is_empty() {
+            "default".to_owned()
+        } else {
+            form.provider_name.trim().to_owned()
+        };
+        let model_alias = if form.model_alias.trim().is_empty() {
+            self.model.clone()
+        } else {
+            form.model_alias.trim().to_owned()
+        };
+        let provider_entry = self
+            .config
+            .providers
+            .entry(provider_name.clone())
+            .or_insert_with(|| crate::config::Provider {
+                kind,
+                base_url: base_url.clone(),
+                api_key_env: None,
+                headers: std::collections::BTreeMap::new(),
+                proxy: None,
+            });
+        provider_entry.kind = kind;
+        provider_entry.base_url = base_url;
+        provider_entry.api_key_env = api_key_env;
+        let model_entry = self
+            .config
+            .models
+            .entry(model_alias.clone())
+            .or_insert_with(|| Model {
+                provider: provider_name.clone(),
+                id: model_id.clone(),
+                context_window: ctx,
+                max_output_tokens: max_out,
+                ..Model::default()
+            });
+        model_entry.provider = provider_name;
+        model_entry.id = model_id.clone();
+        model_entry.context_window = ctx;
+        model_entry.max_output_tokens = max_out;
+        self.config.save(&self.config_path)?;
+        self.backends.clear();
+        self.secrets = self.config.secrets();
+        self.fetched_models.clear();
+        if let Ok((_, model)) = self.config.profile(&self.model) {
+            self.send(Event::PasteSettings {
+                config: self.config.tui.paste.clone(),
+                context_window: model.context_window,
+                reserve_tokens: model.max_output_tokens,
+            });
+            self.send(Event::Context {
+                used: self
+                    .history
+                    .iter()
+                    .map(|(_, m)| message_tokens(m))
+                    .sum::<usize>(),
+                window: model.context_window,
+                reserve: model.max_output_tokens,
+            });
+        }
+        self.send(Event::Status(format!("Setup complete · {model_id}")));
+        Ok(model_id)
+    }
+
     fn save_config(&mut self, form: ConfigForm) -> Result<()> {
         let base_url = form.base_url.trim().trim_end_matches('/').to_owned();
         ensure!(
@@ -1687,6 +2058,150 @@ impl Worker {
         Ok(())
     }
 
+    fn inspect_attachment(&self, raw: &str, require_image: bool) -> Result<(String, bool)> {
+        let expanded = expand_tilde(raw);
+        let candidate = PathBuf::from(&expanded);
+        let bytes = if candidate.is_absolute() {
+            let meta = fs::metadata(&candidate)
+                .with_context(|| format!("cannot access {}", candidate.display()))?;
+            ensure!(meta.is_file(), "attachment must be a regular file");
+            ensure!(
+                meta.len() <= MAX_IMAGE_ATTACH_BYTES as u64,
+                "attachment exceeds 10 MiB limit"
+            );
+            let mut buf = Vec::new();
+            let mut f = File::open(&candidate)?;
+            std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, 64), &mut buf)?;
+            buf
+        } else {
+            let path = self.workspace.resolve(raw, false)?;
+            let meta = fs::metadata(&path)?;
+            ensure!(meta.is_file(), "attachment must be a regular file");
+            ensure!(
+                meta.len() <= MAX_IMAGE_ATTACH_BYTES as u64,
+                "attachment exceeds 10 MiB limit"
+            );
+            let mut buf = Vec::new();
+            let mut f = File::open(&path)?;
+            std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, 64), &mut buf)?;
+            buf
+        };
+        let is_image = detect_image_mime(&candidate, &bytes).is_some();
+        if require_image {
+            ensure!(
+                is_image,
+                "unsupported image format (use PNG, JPEG, WebP, or GIF)"
+            );
+        }
+        Ok((raw.replace('\\', "/"), is_image))
+    }
+
+    fn resolve_attachments(&self, refs: &[AttachmentRef]) -> Result<(String, Vec<Attachment>)> {
+        let mut text_blocks = Vec::new();
+        let mut images = Vec::new();
+        for att in refs {
+            let expanded = expand_tilde(&att.path);
+            let candidate = PathBuf::from(&expanded);
+            let bytes = if candidate.is_absolute() {
+                let meta = fs::metadata(&candidate)
+                    .with_context(|| format!("cannot read attachment {}", att.path))?;
+                ensure!(meta.is_file(), "attachment must be a regular file");
+                ensure!(
+                    meta.len() <= MAX_IMAGE_ATTACH_BYTES as u64,
+                    "attachment exceeds size limit"
+                );
+                fs::read(&candidate)?
+            } else {
+                self.workspace.read(&att.path)?
+            };
+            if let Some(mime) = detect_image_mime(&candidate, &bytes) {
+                ensure!(
+                    bytes.len() <= MAX_IMAGE_ATTACH_BYTES,
+                    "image {} exceeds 10 MiB limit",
+                    att.path
+                );
+                images.push(Attachment {
+                    path: att.path.clone(),
+                    kind: "image".into(),
+                    mime: mime.into(),
+                    data: Some(base64_encode(&bytes)),
+                });
+            } else {
+                ensure!(!att.is_image, "not a supported image: {}", att.path);
+                ensure!(
+                    bytes.len() <= MAX_TEXT_ATTACH_BYTES,
+                    "text file {} exceeds 512 KiB attachment limit",
+                    att.path
+                );
+                crate::workspace::text_file(&bytes)?;
+                let text = String::from_utf8(bytes)
+                    .with_context(|| format!("attachment {} is not valid UTF-8", att.path))?;
+                let safe = redact(text, &self.secrets);
+                text_blocks.push(format!(
+                    "<attached_file path=\"{}\">\n{}\n</attached_file>",
+                    att.path, safe
+                ));
+            }
+        }
+        Ok((text_blocks.join("\n\n"), images))
+    }
+
+    fn list_dir_entries(&self, query: &str) -> Vec<FileEntry> {
+        let norm = query.replace('\\', "/");
+        let (dir_part, prefix) = match norm.rsplit_once('/') {
+            Some((d, p)) => (d, p),
+            None => ("", norm.as_str()),
+        };
+        let target = if dir_part.is_empty() || dir_part == "." {
+            self.workspace.root().to_path_buf()
+        } else {
+            let Ok(resolved) = self.workspace.resolve(dir_part, false) else {
+                return Vec::new();
+            };
+            resolved
+        };
+        let Ok(read_dir) = fs::read_dir(&target) else {
+            return Vec::new();
+        };
+        let needle = prefix.to_ascii_lowercase();
+        let show_hidden = prefix.starts_with('.');
+        let mut entries = Vec::new();
+        for item in read_dir.flatten() {
+            let name = item.file_name().to_string_lossy().into_owned();
+            if name == ".git" || (!show_hidden && name.starts_with('.')) {
+                continue;
+            }
+            if !needle.is_empty() && !name.to_ascii_lowercase().contains(&needle) {
+                continue;
+            }
+            let Ok(meta) = item.metadata() else {
+                continue;
+            };
+            let is_dir = meta.is_dir();
+            let rel = if dir_part.is_empty() || dir_part == "." {
+                name.clone()
+            } else {
+                format!("{dir_part}/{name}")
+            };
+            let is_image = !is_dir && has_image_ext(&item.path());
+            entries.push(FileEntry {
+                path: rel,
+                is_dir,
+                is_image,
+                size: if is_dir { 0 } else { meta.len() },
+            });
+        }
+        entries.sort_by(|a, b| {
+            b.is_dir.cmp(&a.is_dir).then_with(|| {
+                a.path
+                    .to_ascii_lowercase()
+                    .cmp(&b.path.to_ascii_lowercase())
+            })
+        });
+        entries.truncate(50);
+        entries
+    }
+
     fn checkpoint_id(&self, arg: &str, state: &str) -> Result<String> {
         if !arg.is_empty() {
             return Ok(arg.into());
@@ -1697,6 +2212,89 @@ impl Worker {
             .find(|c| c["state"] == state)
             .and_then(|c| c["id"].as_str().map(str::to_owned))
             .context("no matching checkpoint")
+    }
+}
+
+const MAX_IMAGE_ATTACH_BYTES: usize = 10 * 1024 * 1024;
+const MAX_TEXT_ATTACH_BYTES: usize = 512 * 1024;
+
+fn expand_tilde(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\"))
+        && let Some(base) = directories::BaseDirs::new()
+    {
+        return base.home_dir().join(rest).to_string_lossy().into_owned();
+    }
+    path.to_owned()
+}
+
+fn has_image_ext(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif")
+    )
+}
+
+fn detect_image_mime(path: &std::path::Path, head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if head.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some("image/jpeg");
+    }
+    if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("webp") => Some("image/webp"),
+        Some("gif") => Some("image/gif"),
+        _ => None,
+    }
+}
+
+fn parse_timeout_arg(raw: &str) -> Result<u64> {
+    let trimmed = raw.trim();
+    if let Some(secs) = trimmed.strip_suffix('s') {
+        let n: u64 = secs.parse().context("invalid timeout seconds")?;
+        return Ok(n.saturating_mul(1_000).clamp(1_000, 3_600_000));
+    }
+    if let Some(mins) = trimmed.strip_suffix('m') {
+        let n: u64 = mins.parse().context("invalid timeout minutes")?;
+        return Ok(n.saturating_mul(60_000).clamp(1_000, 3_600_000));
+    }
+    let ms: u64 = trimmed
+        .strip_suffix("ms")
+        .unwrap_or(trimmed)
+        .parse()
+        .context("invalid timeout (use ms, Ns, or Nm)")?;
+    Ok(ms.clamp(1_000, 3_600_000))
+}
+
+fn provider_kind_from_str(kind: &str) -> crate::config::ProviderKind {
+    match kind {
+        "openai-responses" => crate::config::ProviderKind::OpenaiResponses,
+        "anthropic" => crate::config::ProviderKind::Anthropic,
+        _ => crate::config::ProviderKind::OpenaiCompatible,
+    }
+}
+
+fn default_api_key_env(kind: crate::config::ProviderKind, url: &reqwest::Url) -> &'static str {
+    match kind {
+        crate::config::ProviderKind::Anthropic => "ANTHROPIC_API_KEY",
+        _ if url.host_str() == Some("api.openai.com") => "OPENAI_API_KEY",
+        _ => "ZYRA_API_KEY",
     }
 }
 
@@ -2324,7 +2922,9 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/tasks", "Manage persistent session tasks"),
     ("/index", "Refresh incremental repo index and rank"),
     ("/deps", "Show file imports and inbound references"),
-    ("/bg", "Start a background command"),
+    ("/bg", "Start a background task (--timeout <dur>)"),
+    ("/attach", "Attach a file or image to the prompt"),
+    ("/image", "Attach an image (PNG/JPG/WebP/GIF)"),
     ("/jobs", "List background jobs"),
     ("/job", "Inspect a background job"),
     ("/kill", "Cancel a background job"),
@@ -2337,6 +2937,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/export", "Export Markdown or JSON"),
     ("/model", "Select model and thinking level"),
     ("/models", "Fetch live models and open selector"),
+    ("/setup", "Run interactive first-time setup"),
     ("/config", "Configure endpoint URL, API key, model"),
     ("/thinking", "Select reasoning / thinking level"),
     ("/reasoning", "Select reasoning / thinking level"),
@@ -2609,5 +3210,185 @@ mod tests {
         );
         assert!(long.len() <= 48);
         assert!(!long.ends_with(' '));
+    }
+
+    #[test]
+    fn first_setup_fetches_models_and_saves_cleanly() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_nonblocking(false).unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            assert!(req.starts_with("GET /v1/models "));
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains("authorization: bearer fixture-setup-token")
+            );
+            let body = r#"{"data":[{"id":"mock-b"},{"id":"mock-a"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let workspace_dir = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        let config_path = config_dir.path().join("config.toml");
+
+        let (events_tx, events_rx) = std::sync::mpsc::channel();
+        let (_app_tx, app_rx) = std::sync::mpsc::channel();
+        let launch = Launch {
+            root: workspace_dir.path().to_path_buf(),
+            directory: data_dir.path().to_path_buf(),
+            config: config_path.clone(),
+            session: None,
+            title: None,
+            model: None,
+            yolo: false,
+            interactive: false,
+        };
+        let mut worker = Worker::open(launch, events_tx, app_rx).unwrap();
+        let mut form = worker.current_config_form();
+        form.base_url = format!("http://{addr}/v1");
+        form.api_key = "fixture-setup-token".into();
+        form.api_key_env = "ZYRA_TEST_SETUP_KEY".into();
+        worker.fetch_setup_models(form.clone(), Cancel::default());
+
+        let fetched = loop {
+            match events_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("expected SetupModels event")
+            {
+                Event::SetupModels(res) => break res.unwrap(),
+                _ => continue,
+            }
+        };
+        server.join().unwrap();
+        assert_eq!(fetched, vec!["mock-a", "mock-b"]);
+        // Fetching alone must not write config.toml or credentials.env
+        assert!(!config_path.exists());
+        assert!(!config_dir.path().join("credentials.env").exists());
+
+        // Now save setup with chosen model
+        form.model_id = "mock-a".into();
+        worker.save_setup(form);
+        let saved_ok = loop {
+            match events_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Event::SetupResult(res) => break res.unwrap(),
+                _ => continue,
+            }
+        };
+        assert_eq!(saved_ok, "mock-a");
+        let raw_toml = fs::read_to_string(&config_path).unwrap();
+        assert!(!raw_toml.contains("fixture-setup-token"));
+        assert!(raw_toml.contains("mock-a"));
+        assert!(raw_toml.contains("ZYRA_TEST_SETUP_KEY"));
+        let env_raw = fs::read_to_string(config_dir.path().join("credentials.env")).unwrap();
+        assert!(env_raw.contains("ZYRA_TEST_SETUP_KEY=fixture-setup-token"));
+
+        // Saving a keyless local endpoint should clear api_key_env so no key is required
+        let local_form = ConfigForm {
+            provider_name: "default".into(),
+            provider_type: "openai-compatible".into(),
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            api_key_env: "OPENAI_API_KEY".into(),
+            api_key: String::new(),
+            has_key: false,
+            model_alias: "default".into(),
+            model_id: "local-test-model".into(),
+            context_window: "32768".into(),
+            max_output_tokens: "4096".into(),
+        };
+        worker.save_setup(local_form);
+        let reloaded = Config::load(&config_path).unwrap();
+        assert!(reloaded.providers["default"].api_key_env.is_none());
+        assert_eq!(reloaded.models["default"].id, "local-test-model");
+    }
+
+    #[test]
+    fn attachments_and_at_directory_listing_work() {
+        let workspace_dir = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        fs::create_dir(workspace_dir.path().join("src")).unwrap();
+        fs::write(workspace_dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        let png = [
+            0x89u8, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 0, 0, 0,
+        ];
+        fs::write(workspace_dir.path().join("shot.png"), png).unwrap();
+        fs::write(workspace_dir.path().join("notes.txt"), "hello world").unwrap();
+
+        let (events_tx, _events_rx) = std::sync::mpsc::channel();
+        let (_app_tx, app_rx) = std::sync::mpsc::channel();
+        let worker = Worker::open(
+            Launch {
+                root: workspace_dir.path().to_path_buf(),
+                directory: data_dir.path().to_path_buf(),
+                config: config_dir.path().join("config.toml"),
+                session: None,
+                title: None,
+                model: None,
+                yolo: false,
+                interactive: false,
+            },
+            events_tx,
+            app_rx,
+        )
+        .unwrap();
+
+        // Root listing sorts directories first and tags images
+        let root_entries = worker.list_dir_entries("");
+        assert_eq!(root_entries[0].path, "src");
+        assert!(root_entries[0].is_dir);
+        assert!(
+            root_entries
+                .iter()
+                .any(|e| e.path == "shot.png" && e.is_image)
+        );
+        assert!(
+            root_entries
+                .iter()
+                .any(|e| e.path == "notes.txt" && !e.is_image)
+        );
+
+        // Subdirectory listing works
+        let src_entries = worker.list_dir_entries("src/m");
+        assert_eq!(src_entries.len(), 1);
+        assert_eq!(src_entries[0].path, "src/main.rs");
+
+        // Resolve text + image attachments
+        let (text, images) = worker
+            .resolve_attachments(&[
+                AttachmentRef {
+                    path: "notes.txt".into(),
+                    is_image: false,
+                },
+                AttachmentRef {
+                    path: "shot.png".into(),
+                    is_image: true,
+                },
+            ])
+            .unwrap();
+        assert!(text.contains("<attached_file path=\"notes.txt\">"));
+        assert!(text.contains("hello world"));
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].mime, "image/png");
+        assert_eq!(
+            images[0].data.as_deref(),
+            Some(base64_encode(&png).as_str())
+        );
+
+        // Timeout parser handles ms, s, m
+        assert_eq!(parse_timeout_arg("30s").unwrap(), 30_000);
+        assert_eq!(parse_timeout_arg("2m").unwrap(), 120_000);
+        assert_eq!(parse_timeout_arg("5000").unwrap(), 5_000);
     }
 }

@@ -792,6 +792,84 @@ impl SegmentedBuffer {
             .collect()
     }
 
+    pub fn attachments(&self) -> Vec<(String, bool)> {
+        self.segments
+            .iter()
+            .filter_map(|s| match s {
+                Segment::FileRef { path, .. } => Some((path.clone(), false)),
+                Segment::ImageRef { path, .. } => Some((path.clone(), true)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn has_attachments(&self) -> bool {
+        self.segments
+            .iter()
+            .any(|s| matches!(s, Segment::FileRef { .. } | Segment::ImageRef { .. }))
+    }
+
+    /// Returns the active `@query` token directly before the cursor, if any.
+    /// Triggers when `@` is at the start of text or immediately preceded by whitespace.
+    pub fn at_query_before_cursor(&self) -> Option<String> {
+        let Some(Segment::Text(s)) = self.segments.get(self.cursor.seg) else {
+            return None;
+        };
+        let before = &s[..self.cursor.off.min(s.len())];
+        let at_idx = before.rfind('@')?;
+        let after_at = &before[at_idx + 1..];
+        if after_at.chars().any(char::is_whitespace) {
+            return None;
+        }
+        if at_idx > 0
+            && let Some(prev) = before[..at_idx].chars().next_back()
+            && !prev.is_whitespace()
+        {
+            return None;
+        }
+        Some(after_at.to_owned())
+    }
+
+    /// Replaces the active `@query` directly before the cursor with text or an atom.
+    pub fn replace_at_token_with_text(&mut self, replacement: &str) -> bool {
+        let Some(Segment::Text(s)) = self.segments.get(self.cursor.seg) else {
+            return false;
+        };
+        let off = self.cursor.off.min(s.len());
+        let before = &s[..off];
+        let Some(at_idx) = before.rfind('@') else {
+            return false;
+        };
+        self.save();
+        if let Some(Segment::Text(s)) = self.segments.get_mut(self.cursor.seg) {
+            s.replace_range(at_idx..off, replacement);
+            self.cursor.off = at_idx + replacement.len();
+            return true;
+        }
+        false
+    }
+
+    /// Replaces the active `@query` directly before the cursor with a `FileRef`/`ImageRef` atom + trailing space.
+    pub fn replace_at_token_with_atom(&mut self, atom: Segment) -> bool {
+        let Some(Segment::Text(s)) = self.segments.get(self.cursor.seg) else {
+            return false;
+        };
+        let off = self.cursor.off.min(s.len());
+        let before = &s[..off];
+        let Some(at_idx) = before.rfind('@') else {
+            return false;
+        };
+        self.save();
+        let Some(Segment::Text(s)) = self.segments.get_mut(self.cursor.seg) else {
+            return false;
+        };
+        s.replace_range(at_idx..off, "");
+        self.cursor.off = at_idx;
+        self.insert_atom(atom);
+        self.insert_text(" ");
+        true
+    }
+
     pub fn find_paste_mut(&mut self, id: u64) -> Option<&mut PasteSegment> {
         self.segments.iter_mut().find_map(|s| match s {
             Segment::Paste(p) if p.id == id => Some(p),

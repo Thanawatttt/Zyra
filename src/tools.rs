@@ -34,10 +34,12 @@ pub fn schemas(with_mcp: bool, with_web_search: bool) -> Vec<Value> {
             json!({"path":string,"revision":string,"operations":array,"files":array}),vec![]),
         ("refactor","Replace a unique AST symbol (symbol,text), or rename via configured LSP (operation=lsp_rename,line,column,new_name). Full revision required. Positions are one-based Unicode characters.",
             json!({"path":string,"revision":string,"symbol":string,"text":string,"operation":{"enum":["replace_symbol","lsp_rename"]},"line":integer,"column":integer,"new_name":string}),vec!["path","revision"]),
-        ("execute","Run a direct executable with arguments, or a native stages pipeline ({program,args}[]) without a shell. Paths are workspace-relative. Output is bounded and archived.",
-            json!({"program":string,"args":{"type":"array","items":string},"stages":array,"cwd":string,"timeout_ms":integer,"stdin":string}),vec![]),
-        ("verify","Run a verification command and return compressed stdout/stderr with exit status.",
+        ("execute","Run a direct executable or stages pipeline ({program,args}[]) without a shell. Set timeout_ms (default 120000, up to 3600000) to wait longer. For long-running commands, set background=true to return a task_id immediately; you are notified automatically when it finishes.",
+            json!({"program":string,"args":{"type":"array","items":string},"stages":array,"cwd":string,"timeout_ms":integer,"stdin":string,"background":boolean}),vec![]),
+        ("verify","Run a verification command and return compressed stdout/stderr with exit status. Set timeout_ms (up to 3600000) for long builds/tests.",
             json!({"program":string,"args":{"type":"array","items":string},"cwd":string,"timeout_ms":integer}),vec!["program"]),
+        ("task","List, inspect, or kill background command tasks started with execute background=true or /bg.",
+            json!({"operation":{"enum":["list","status","kill"]},"id":string}),vec![]),
         ("checkpoint","List edit checkpoints or view a checkpoint diff by ID.",
             json!({"id":string}),vec![]),
         ("batch","Run independent explore, search or read operations, each with a tool field. Ordered results.",
@@ -74,6 +76,8 @@ pub struct Dispatcher<'a> {
     pub language_servers: &'a std::collections::BTreeMap<String, LanguageServer>,
     pub mcp_servers: &'a BTreeMap<String, McpServer>,
     pub mcp: &'a mut crate::mcp::Manager,
+    pub jobs: &'a mut process::BackgroundJobs,
+    pub job_notify: Option<std::sync::mpsc::Sender<process::JobDone>>,
     pub web_search: Option<&'a WebSearch>,
     pub approve: &'a mut dyn FnMut(&str) -> bool,
     pub ask: &'a mut dyn FnMut(&str) -> Result<Option<String>>,
@@ -84,7 +88,7 @@ impl Dispatcher<'_> {
         self.cancel.check()?;
         let effect = matches!(
             call.name.as_str(),
-            "edit" | "refactor" | "execute" | "verify" | "mcp" | "ask_user" | "web_search"
+            "edit" | "refactor" | "execute" | "verify" | "task" | "mcp" | "ask_user" | "web_search"
         );
         let args = call.args()?;
         if let Claim::Return(result) = self.store.claim(self.session, self.turn, call, effect)? {
@@ -113,6 +117,7 @@ impl Dispatcher<'_> {
             }
             "edit" | "refactor" => self.edit(tool, args),
             "execute" | "verify" => self.run_process(args),
+            "task" => self.manage_task(args),
             "mcp" => self.mcp(args),
             "web_search" => {
                 let config = self.web_search.context("web search is not configured")?;
@@ -347,6 +352,29 @@ impl Dispatcher<'_> {
         )
     }
 
+    fn manage_task(&mut self, args: &Value) -> Result<Value> {
+        let op = args["operation"].as_str().unwrap_or_else(|| {
+            if args.get("id").is_some() {
+                "status"
+            } else {
+                "list"
+            }
+        });
+        match op {
+            "list" => Ok(json!({"tasks": self.jobs.list()})),
+            "status" => {
+                let id = field(args, "id")?;
+                self.jobs.poll(id)
+            }
+            "kill" => {
+                let id = field(args, "id")?;
+                self.jobs.kill(id)?;
+                Ok(json!({"id": id, "status": "cancelling"}))
+            }
+            _ => bail!("unknown task operation (expected list, status, or kill)"),
+        }
+    }
+
     fn run_process(&mut self, args: &Value) -> Result<Value> {
         ensure!(
             self.mode != Mode::Plan,
@@ -363,6 +391,44 @@ impl Dispatcher<'_> {
             self.cancel,
             &self.permissions.denied_programs,
         )?;
+        if args["background"].as_bool() == Some(true) {
+            ensure!(
+                args.get("stages").is_none(),
+                "background mode supports a single executable (not stages pipeline)"
+            );
+            let program = field(args, "program")?;
+            process::validate_program(program, &self.permissions.denied_programs)?;
+            let timeout_ms = number(args, "timeout_ms", 300_000, 3_600_000) as u64;
+            let allowed = self.mode == Mode::Yolo
+                || (self.mode == Mode::Auto
+                    && self
+                        .permissions
+                        .auto_programs
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(program)));
+            if !allowed {
+                let preview = json!({"background":true,"program":program,"args":args["args"],"cwd":args["cwd"],"timeout_ms":timeout_ms});
+                let preview = redact(preview.to_string(), self.secrets);
+                ensure!(
+                    (self.approve)(&preview),
+                    "background command approval denied"
+                );
+            }
+            let id = self.jobs.start_notified(
+                args.clone(),
+                cwd,
+                self.process_policy.clone(),
+                timeout_ms,
+                self.job_notify.clone(),
+            )?;
+            return Ok(json!({
+                "task_id": id,
+                "status": "running",
+                "program": program,
+                "timeout_ms": timeout_ms,
+                "note": "Running in background. You will be notified automatically when it finishes."
+            }));
+        }
         let capture = if let Some(stages) = args.get("stages").and_then(Value::as_array) {
             ensure!(!stages.is_empty(), "pipeline requires at least one stage");
             let mut all_allowed = self.mode == Mode::Auto || self.mode == Mode::Yolo;

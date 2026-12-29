@@ -11,6 +11,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -109,7 +110,7 @@ pub fn run_pipeline(
     let job = Job::new()?;
     let start = Instant::now();
     let mut prev_stdout: Option<std::process::ChildStdout> = None;
-    let total_timeout = Duration::from_millis(timeout_ms.unwrap_or(120_000).clamp(1, 600_000));
+    let total_timeout = Duration::from_millis(timeout_ms.unwrap_or(120_000).clamp(1, 3_600_000));
     for spec in stages {
         let program = field(spec, "program")?;
         let exe = executable(program)?;
@@ -302,7 +303,7 @@ pub fn run_with_policy(
         None => vec![],
     };
     ensure!(args.len() <= 256, "too many process arguments");
-    let timeout = Duration::from_millis(number(spec, "timeout_ms", 120_000, 600_000) as u64)
+    let timeout = Duration::from_millis(number(spec, "timeout_ms", 120_000, 3_600_000) as u64)
         .max(Duration::from_millis(1));
     let input = spec["stdin"].as_str().unwrap_or_default();
     ensure!(input.len() <= 64 * 1024, "stdin exceeds local size limit");
@@ -438,9 +439,23 @@ pub fn run_with_policy(
     })
 }
 
+#[derive(Clone, Debug)]
+pub struct JobDone {
+    pub id: String,
+    pub label: String,
+    pub timeout_ms: u64,
+    pub exit_code: Option<i32>,
+    pub status: String,
+    pub elapsed_ms: u64,
+    pub stdout: String,
+    pub stderr: String,
+    pub error: Option<String>,
+}
+
 pub struct BackgroundJob {
     pub id: String,
     pub label: String,
+    pub timeout_ms: u64,
     cancel: Cancel,
     result: std::sync::Arc<std::sync::Mutex<Option<Result<Capture>>>>,
     started: Instant,
@@ -462,21 +477,86 @@ impl Drop for BackgroundJobs {
 
 impl BackgroundJobs {
     pub fn start(&mut self, spec: Value, cwd: PathBuf, policy: ProcessPolicy) -> Result<String> {
-        ensure!(self.jobs.len() < 16, "background job limit reached");
+        let timeout_ms = number(&spec, "timeout_ms", 300_000, 3_600_000) as u64;
+        self.start_notified(spec, cwd, policy, timeout_ms, None)
+    }
+
+    pub fn start_notified(
+        &mut self,
+        mut spec: Value,
+        cwd: PathBuf,
+        policy: ProcessPolicy,
+        timeout_ms: u64,
+        notify: Option<mpsc::Sender<JobDone>>,
+    ) -> Result<String> {
+        if self.jobs.len() >= 32 {
+            if let Some(pos) = self
+                .jobs
+                .iter()
+                .position(|j| j.result.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+            {
+                self.jobs.remove(pos);
+            } else {
+                anyhow::bail!("background job limit reached (32 running)");
+            }
+        }
+        let timeout_ms = timeout_ms.clamp(1_000, 3_600_000);
+        spec["timeout_ms"] = json!(timeout_ms);
         let program = field(&spec, "program")?.to_owned();
+        let label = {
+            let mut text = program.clone();
+            if let Some(args) = spec["args"].as_array() {
+                for a in args.iter().filter_map(Value::as_str).take(6) {
+                    text.push(' ');
+                    text.push_str(a);
+                }
+            }
+            preview(&text, 120).to_owned()
+        };
         self.counter += 1;
         let id = format!("job-{}", self.counter);
         let cancel = Cancel::default();
         let worker_cancel = cancel.clone();
         let result = std::sync::Arc::new(std::sync::Mutex::new(None));
         let slot = std::sync::Arc::clone(&result);
+        let job_id = id.clone();
+        let job_label = label.clone();
         thread::spawn(move || {
+            let started = Instant::now();
             let outcome = run_with_policy(&spec, &cwd, &policy, &worker_cancel);
+            if let Some(tx) = notify {
+                let done = match &outcome {
+                    Ok(capture) => JobDone {
+                        id: job_id,
+                        label: job_label,
+                        timeout_ms,
+                        exit_code: capture.exit,
+                        status: capture.cause.to_owned(),
+                        elapsed_ms: capture.elapsed_ms as u64,
+                        stdout: capture.stdout.clone(),
+                        stderr: capture.stderr.clone(),
+                        error: None,
+                    },
+                    Err(err) => JobDone {
+                        id: job_id,
+                        label: job_label,
+                        timeout_ms,
+                        exit_code: None,
+                        status: "error".into(),
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        error: Some(err.to_string()),
+                    },
+                };
+                let _ = tx.send(done);
+            }
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
         });
         self.jobs.push(BackgroundJob {
             id: id.clone(),
-            label: program,
+            label,
+            timeout_ms,
             cancel,
             result,
             started: Instant::now(),
@@ -502,6 +582,7 @@ impl BackgroundJobs {
                     "id": job.id,
                     "program": job.label,
                     "state": state,
+                    "timeout_ms": job.timeout_ms,
                     "elapsed_ms": job.started.elapsed().as_millis() as u64,
                 })
             })
@@ -518,18 +599,28 @@ impl BackgroundJobs {
         match guard.as_ref() {
             None => Ok(json!({
                 "id": job.id,
+                "program": job.label,
                 "state": "running",
+                "timeout_ms": job.timeout_ms,
                 "elapsed_ms": job.started.elapsed().as_millis() as u64
             })),
             Some(Ok(capture)) => Ok(json!({
                 "id": job.id,
+                "program": job.label,
                 "state": capture.cause,
                 "exit_code": capture.exit,
+                "timeout_ms": job.timeout_ms,
                 "elapsed_ms": capture.elapsed_ms as u64,
                 "stdout": preview(&capture.stdout, 8_000),
                 "stderr": preview(&capture.stderr, 8_000),
             })),
-            Some(Err(err)) => Ok(json!({"id": job.id, "state": "error", "error": err.to_string()})),
+            Some(Err(err)) => Ok(json!({
+                "id": job.id,
+                "program": job.label,
+                "state": "error",
+                "timeout_ms": job.timeout_ms,
+                "error": err.to_string(),
+            })),
         }
     }
 
@@ -896,5 +987,27 @@ mod tests {
             thread::sleep(Duration::from_millis(15));
         }
         assert!(finished);
+    }
+
+    #[test]
+    fn background_job_notifies_completion_with_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut jobs = BackgroundJobs::default();
+        let (tx, rx) = mpsc::channel();
+        let id = jobs
+            .start_notified(
+                json!({"program":"git","args":["--version"]}),
+                dir.path().to_path_buf(),
+                ProcessPolicy::default(),
+                45_000,
+                Some(tx),
+            )
+            .unwrap();
+        let done = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(done.id, id);
+        assert_eq!(done.timeout_ms, 45_000);
+        assert_eq!(done.exit_code, Some(0));
+        assert!(done.label.contains("git"));
+        assert!(done.stdout.to_ascii_lowercase().contains("git version"));
     }
 }

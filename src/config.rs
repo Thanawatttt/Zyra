@@ -485,6 +485,12 @@ impl Config {
     }
 }
 
+pub fn needs_first_setup(config_path: &std::path::Path) -> bool {
+    !config_path.exists()
+        && env::var_os("OPENAI_API_KEY").is_none()
+        && env::var_os("OPENAI_BASE_URL").is_none()
+}
+
 pub fn valid_env_name(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {

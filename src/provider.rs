@@ -264,15 +264,23 @@ impl Backend {
     }
 
     pub fn fetch_models(&self, cancel: &Cancel) -> Result<Vec<String>> {
-        let url = self
-            .models_url()
-            .map_err(|e| Failure::Permanent(e.to_string()))?;
         let key = self
             .provider
             .key()
             .map_err(|e| Failure::Permanent(e.to_string()))?;
+        self.fetch_models_with_key(key.as_deref(), cancel)
+    }
+
+    pub fn fetch_models_with_key(
+        &self,
+        key_override: Option<&str>,
+        cancel: &Cancel,
+    ) -> Result<Vec<String>> {
+        let url = self
+            .models_url()
+            .map_err(|e| Failure::Permanent(e.to_string()))?;
         let mut request = self.client.get(url);
-        if let Some(key) = key {
+        if let Some(key) = key_override.filter(|k| !k.is_empty()) {
             request = match self.provider.kind {
                 ProviderKind::Anthropic => request.header("x-api-key", key),
                 _ => request.bearer_auth(key),
@@ -489,7 +497,23 @@ fn request_body(
                 if let Some(id) = &message.call_id {
                     input.push(json!({"type":"function_call_output","call_id":id,"output":message.content}));
                 } else {
-                    if !message.content.is_empty() {
+                    if message.has_image_attachments() {
+                        let mut parts = Vec::new();
+                        if !message.content.is_empty() {
+                            parts.push(json!({"type":"input_text","text":message.content}));
+                        }
+                        for att in &message.attachments {
+                            if att.kind == "image"
+                                && let Some(data) = &att.data
+                            {
+                                parts.push(json!({
+                                    "type":"input_image",
+                                    "image_url": format!("data:{};base64,{data}", att.mime)
+                                }));
+                            }
+                        }
+                        input.push(json!({"role":message.role,"content":parts}));
+                    } else if !message.content.is_empty() {
                         input.push(json!({"role":message.role,"content":message.content}));
                     }
                     input.extend(message.calls.iter().map(|call| json!({
@@ -532,6 +556,16 @@ fn request_body(
                 } else {
                     if !message.content.is_empty() {
                         content.push(json!({"type":"text","text":message.content}));
+                    }
+                    for att in &message.attachments {
+                        if att.kind == "image"
+                            && let Some(data) = &att.data
+                        {
+                            content.push(json!({
+                                "type":"image",
+                                "source":{"type":"base64","media_type":att.mime,"data":data}
+                            }));
+                        }
                     }
                     content.extend(message.calls.iter().map(|call| {
                         json!({
@@ -1126,5 +1160,50 @@ mod tests {
         assert_eq!(parse_models_response(&doc), vec!["a-model", "z-model"]);
         let flat = json!(["m2", "m1"]);
         assert_eq!(parse_models_response(&flat), vec!["m1", "m2"]);
+    }
+
+    #[test]
+    fn encodes_image_attachments_for_all_provider_kinds() {
+        let mut msg = Message::new("user", "describe this");
+        msg.attachments.push(crate::wire::Attachment {
+            path: "shot.png".into(),
+            kind: "image".into(),
+            mime: "image/png".into(),
+            data: Some("AQID".into()),
+        });
+        let model = Model::default();
+
+        let compat = request_body(
+            ProviderKind::OpenaiCompatible,
+            &model,
+            &[msg.clone()],
+            &[],
+            false,
+        );
+        assert_eq!(
+            compat["messages"][0]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AQID"
+        );
+
+        let resp = request_body(
+            ProviderKind::OpenaiResponses,
+            &model,
+            &[msg.clone()],
+            &[],
+            false,
+        );
+        assert_eq!(resp["input"][0]["content"][0]["type"], "input_text");
+        assert_eq!(
+            resp["input"][0]["content"][1]["image_url"],
+            "data:image/png;base64,AQID"
+        );
+
+        let anth = request_body(ProviderKind::Anthropic, &model, &[msg], &[], false);
+        assert_eq!(anth["messages"][0]["content"][1]["type"], "image");
+        assert_eq!(
+            anth["messages"][0]["content"][1]["source"]["media_type"],
+            "image/png"
+        );
+        assert_eq!(anth["messages"][0]["content"][1]["source"]["data"], "AQID");
     }
 }

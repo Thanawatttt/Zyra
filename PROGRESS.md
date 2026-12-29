@@ -419,3 +419,36 @@ The published `v0.1.0` workflow built and smoke-tested all three targets. After 
 - The interactive startup draws a short animated Z and can be dismissed by input.
 
 Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and standard tests passed (82 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test). The mock provider verified the `/new` and `/new --clean` requests. Unit tests verified workspace isolation, reopening and forking memory, update version ordering and checksum validation, archive extraction, and startup animation frames. Opt-in benchmarks and the real language-server test were not run.
+
+
+## 2026-12-29 — First-Time Setup, File/Image Attachments, `@` File Picker, and Background Task Notifications
+
+### Changes
+
+- `src/config.rs`, `src/provider.rs`, `src/agent.rs`, `src/tui.rs`:
+  - Added `needs_first_setup` (triggers on first interactive launch when `config.toml` does not exist and `OPENAI_API_KEY`/`OPENAI_BASE_URL` are unset) and `/setup` command.
+  - Added `Backend::fetch_models_with_key` to fetch `/models` with a transient API key and fast timeouts without writing credentials or mutating env vars.
+  - Added `PickerModal::Setup` (`SetupState` / `draw_setup`) with provider cycling, URL and masked API key paste support, live `/models` fetch with spinner, scrollable/filterable fetched model selection, private `credentials.env` saving (and keyless local endpoint support), inline errors, and `Esc` to skip.
+- `src/wire.rs`, `src/provider.rs`, `src/paste.rs`, `src/agent.rs`, `src/tui.rs`:
+  - Added `Attachment` and pure-Rust `base64_encode`, plus multimodal image payload serialization for `OpenaiCompatible`, `OpenaiResponses`, and `Anthropic`.
+  - Added `SegmentedBuffer` attachment and `@`-token helpers (`attachments`, `has_attachments`, `at_query_before_cursor`, `replace_at_token_with_text`, `replace_at_token_with_atom`).
+  - Added `Request::ListDir`, `Event::FileList`, `Event::Attach`, `/attach`, `/image`, magic-byte/extension image detection, secret-redacted text file inlining, and the `@` folder/file picker popup (runs off the terminal thread, drills into folders, tags images, inserts collapsed pills).
+- `src/process.rs`, `src/tools.rs`, `src/agent.rs`, `src/tui.rs`:
+  - Extended `execute`/`verify` `timeout_ms` up to 3,600,000 ms (1 h) and added `execute` `background=true` returning a `task_id` + `timeout_ms`.
+  - Added `JobDone` and `BackgroundJobs::start_notified` (32-job cap with finished-job eviction), compact `task` tool (`list`/`status`/`kill`), and `/bg --timeout <ms|Ns|Nm> <program> [args...]`.
+  - Wired `job_done_rx` polling into `Worker::listen` in interactive mode so finished background tasks archive output, update status, and wake the agent with a paired notification turn (`Event::JobStartedTurn`).
+
+### Verification Gates (Windows x86-64 MSVC)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Pass |
+| `cargo clippy --locked --all-targets -- -D warnings` | Pass |
+| `cargo test --locked` | Pass (86 unit tests, 3 `mock_agent` integration tests; `benchmarks` and `language_server` ignored by default, `terminal` has 0 Windows tests) |
+
+New tests verified: `tui::tests::first_setup_modal_pastes_fetches_selects_and_saves`, `agent::tests::first_setup_fetches_models_and_saves_cleanly`, `provider::tests::encodes_image_attachments_for_all_provider_kinds`, `agent::tests::attachments_and_at_directory_listing_work`, `tui::tests::at_file_picker_drills_into_dir_and_attaches_files`, and `process::tests::background_job_notifies_completion_with_timeout`.
+
+### Not Run
+
+- Unix PTY smoke test (`tests/terminal.rs`), `tests/language_server.rs`, and release-mode benchmarks were not run.
+- Live external provider calls were not run (local mock HTTP server used for `/models` fetch tests).
