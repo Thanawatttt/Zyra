@@ -8,10 +8,20 @@
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+  <div class="read-progress" id="read-progress" aria-hidden="true"></div>
+  <div class="bg-grid" aria-hidden="true"></div>
+  <div class="bg-orbs" aria-hidden="true">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+  </div>
   <header class="nav">
     <div class="container nav-inner">
       <a class="brand" href="index.html">
-        <span class="brand-mark">Z</span>
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none">
+            <path class="z-stroke" d="M5 6h14L5 18h14" stroke="#67e8f9" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </span>
         <span>Zyra</span>
       </a>
       <nav class="nav-links">
@@ -25,7 +35,10 @@
 
   <div class="container docs-layout">
     <aside class="docs-sidebar">
-      <input class="docs-search" id="docs-search" type="search" placeholder="Search docs…" aria-label="Search documentation">
+      <div class="search-wrap">
+        <input class="docs-search" id="docs-search" type="search" placeholder="Search docs…" aria-label="Search documentation">
+        <div class="search-count" id="search-count"></div>
+      </div>
 
       <div class="sidebar-group">
         <p class="sidebar-title">Getting Started</p>
