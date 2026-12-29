@@ -359,3 +359,10 @@ On Windows ConPTY / non-bracketed terminals, multiline pastes can arrive as rapi
 - Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and the standard test suite passed (71 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test).
 - Checked edit cards, question input, and footer layouts with Ratatui's test backend at mobile and desktop widths. A local HTTP fixture verified web query encoding, API-key header handling, and source filtering. A mock provider verified that answering a question resumes the same tool exchange. Live Brave searches were not run.
 - The earlier Windows x64 release workflow passed its executable smoke test and uploaded a ZIP and checksum during the pull request run. The publish job is exercised on version tags.
+
+## Compact terminal tool summaries and activity
+
+- Explore and search cards show the query or file filter. Explore also reports scanned files and returned paths. Execute and verify cards show the command and its exit status and duration, with the archived output command available in expanded details.
+- The composer border shows temporary model activity during requests. Thinking and response states stay outside the chat history.
+
+Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and the standard suite passed (72 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test). A separate 58-column pseudo-terminal smoke test with a local mock provider verified the composer Thinking state and completed explore and execute cards. The opt-in benchmarks and real language-server test were not run.

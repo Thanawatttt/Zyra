@@ -70,6 +70,7 @@ pub enum Event {
     Message(Message),
     Delta(String),
     Reset,
+    ModelPending,
     Status(String),
     Error(String),
     Done,
@@ -506,6 +507,7 @@ impl Worker {
                         &self.config.retry,
                         cancel,
                         &mut |notice| match notice {
+                            Notice::Requesting => self.send(Event::ModelPending),
                             Notice::Delta(text) => deltas.push(text),
                             Notice::Reset => deltas.reset(),
                             Notice::Retry { attempt, delay } => {
