@@ -1831,20 +1831,18 @@ fn activity_line(state: &State, width: usize, theme: Theme) -> Line<'static> {
         format!("{}m {:02}s", elapsed / 60, elapsed % 60)
     };
     let label = sanitize(status).replace('\n', " ");
-    let mark = if theme.ascii { "o" } else { "•" };
-    let dot = if theme.ascii { "." } else { "·" };
-    let active = (state.anim_tick / 2) % 3;
+    let frames = if theme.ascii {
+        ["/", "-", "\\", "|"]
+    } else {
+        ["◜", "◝", "◞", "◟"]
+    };
+    let arc = frames[(state.anim_tick / 2) % frames.len()];
     let muted = Style::default().fg(theme.muted);
-    let mut spans = vec![Span::raw(" ")];
-    for index in 0..3 {
-        spans.push(if index == active {
-            Span::styled(mark, Style::default().fg(theme.purple))
-        } else {
-            Span::styled(dot, muted)
-        });
-    }
-    spans.push(Span::raw(" "));
-    let available = width.saturating_sub(5);
+    let mut spans = vec![Span::styled(
+        format!(" {arc} "),
+        Style::default().fg(theme.cyan),
+    )];
+    let available = width.saturating_sub(3);
     spans.push(Span::raw(fit_text(&label, available, theme.ascii)));
     if compaction.is_none() {
         let mut remaining = available.saturating_sub(label.width());
@@ -2000,6 +1998,80 @@ fn palette(text: &str) -> Vec<(&'static str, &'static str)> {
     items
 }
 
+fn draw_header(frame: &mut ratatui::Frame, area: Rect, state: &State, theme: Theme) {
+    let width = usize::from(area.width);
+    let brand = if theme.ascii || width < 10 {
+        " Zyra"
+    } else {
+        " ◈ Zyra"
+    };
+    let branch = sanitize(&state.branch).replace('\n', " ");
+    let branch_budget = width.saturating_sub(brand.width() + 10).min(30);
+    let branch = if !branch.is_empty() && branch_budget >= 7 {
+        let icon = if theme.ascii { "git " } else { "⎇ " };
+        fit_text(&format!("{icon}{branch}"), branch_budget, theme.ascii)
+    } else {
+        String::new()
+    };
+    let folder_budget = width.saturating_sub(brand.width() + branch.width() + 5);
+    let mut folder = sanitize(&state.project).replace('\n', " ");
+    if folder.width() > folder_budget {
+        let ellipsis = if theme.ascii { "..." } else { "…" };
+        if let Some(mut remaining) = folder_budget.checked_sub(ellipsis.width()) {
+            let mut start = folder.len();
+            for (index, grapheme) in folder.grapheme_indices(true).rev() {
+                let Some(next) = remaining.checked_sub(grapheme.width()) else {
+                    break;
+                };
+                remaining = next;
+                start = index;
+            }
+            folder = format!("{ellipsis}{}", &folder[start..]);
+        } else {
+            folder.clear();
+        }
+    }
+
+    let mut spans = vec![Span::styled(
+        brand,
+        Style::default()
+            .fg(theme.purple)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if !folder.is_empty() {
+        spans.push(Span::styled(
+            format!("  {folder}"),
+            Style::default().fg(theme.muted),
+        ));
+    }
+    if !branch.is_empty() {
+        let used: usize = spans.iter().map(Span::width).sum();
+        let gap = if width >= 64 {
+            width.saturating_sub(used + branch.width() + 1)
+        } else {
+            2
+        };
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(branch, Style::default().fg(theme.cyan)));
+    }
+    let borders = match area.height {
+        3.. => Borders::TOP | Borders::BOTTOM,
+        2 => Borders::TOP,
+        _ => Borders::NONE,
+    };
+    let mut block = Block::default()
+        .borders(borders)
+        .border_style(Style::default().fg(theme.border_dim));
+    if theme.ascii {
+        block = block.border_set(ratatui::symbols::border::Set {
+            horizontal_top: "-",
+            horizontal_bottom: "-",
+            ..ratatui::symbols::border::PLAIN
+        });
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
+}
+
 fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
     let area = frame.area();
     if area.width < 6 || area.height < 5 {
@@ -2017,10 +2089,17 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
     let show_activity = state.busy.is_some() || state.compaction.is_some();
     let activity_height = u16::from(show_activity);
     let divider_height = u16::from(!show_activity);
-    let height = (composer_lines.len().clamp(1, 5) as u16 + divider_height)
-        .min(area.height.saturating_sub(3 + activity_height));
+    let header_height = match area.height {
+        14.. => 3,
+        8..=13 => 2,
+        _ => 1,
+    };
+    let height = (composer_lines.len().clamp(1, 5) as u16 + divider_height).min(
+        area.height
+            .saturating_sub(header_height + 2 + activity_height),
+    );
     let [header, body, activity, input, status] = Layout::vertical([
-        Constraint::Length(1),
+        Constraint::Length(header_height),
         Constraint::Min(1),
         Constraint::Length(activity_height),
         Constraint::Length(height),
@@ -2034,53 +2113,15 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
     } else {
         (body, None)
     };
-    let brand = if theme.ascii { " Zyra " } else { " ◈ Zyra " };
-    let branch_text = if state.branch.is_empty() {
-        String::new()
-    } else if theme.ascii {
-        format!("  [{}]", sanitize(&state.branch))
-    } else {
-        format!("  ⎇ {}", sanitize(&state.branch))
-    };
-    let max_folder = usize::from(header.width)
-        .saturating_sub(brand.width() + branch_text.width() + 2)
-        .max(4);
-    let raw_folder = sanitize(&state.project);
-    let folder = if raw_folder.width() > max_folder {
-        let mut kept = String::new();
-        let mut used = 1;
-        for ch in raw_folder.chars().rev() {
-            let w = ch.to_string().width();
-            if used + w > max_folder {
-                break;
-            }
-            kept.push(ch);
-            used += w;
-        }
-        format!("…{}", kept.chars().rev().collect::<String>())
-    } else {
-        raw_folder
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                brand,
-                Style::default()
-                    .fg(theme.purple)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!(" {folder}"), Style::default().fg(theme.muted)),
-            Span::styled(branch_text, Style::default().fg(theme.cyan)),
-        ])),
-        header,
-    );
+    draw_header(frame, header, state, theme);
 
     let width = usize::from(body.width.saturating_sub(2));
     let mut visible = Vec::<Line<'static>>::new();
-    if !state.stream.is_empty() {
+    let stream = state.stream.trim_start_matches(['\r', '\n']);
+    if !stream.is_empty() {
         let badge = if theme.ascii { "* " } else { "◈ " };
         let mut streamed = highlight_lines(
-            &sanitize(preview(&state.stream, 48_000)),
+            &sanitize(preview(stream, 48_000)),
             width.saturating_sub(2),
             theme,
         );
@@ -2317,11 +2358,16 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
                 message.content.clone(),
             ),
         };
-        let mut rendered = if message.role == "local" && text.starts_with("File: ") {
-            hashlines(&text, width.saturating_sub(2), false, theme)
+        let display = if message.role == "assistant" {
+            text.trim_start_matches(['\r', '\n'])
+        } else {
+            &text
+        };
+        let mut rendered = if message.role == "local" && display.starts_with("File: ") {
+            hashlines(display, width.saturating_sub(2), false, theme)
         } else {
             highlight_lines(
-                &sanitize(preview(&text, 48_000)),
+                &sanitize(preview(display, 48_000)),
                 width.saturating_sub(2),
                 theme,
             )
@@ -3688,9 +3734,9 @@ mod tests {
             .collect();
         assert!(indicator.contains("Waiting for model"));
         assert!(!indicator.contains('─'));
-        let old_dots = activity_line(&state, 42, theme).spans[1..4].to_vec();
+        let old_arc = activity_line(&state, 42, theme).spans[0].clone();
         state.anim_tick += 2;
-        assert_ne!(old_dots, activity_line(&state, 42, theme).spans[1..4]);
+        assert_ne!(old_arc, activity_line(&state, 42, theme).spans[0]);
         assert!(state.event(
             Event::Progress("Thinking: Checking project files".into()),
             &requests
@@ -3735,6 +3781,39 @@ mod tests {
         assert!(!rendered2.contains("Thinking"));
         assert!(!rendered2.contains("Found the failing test"));
         assert!(rendered2.contains("Keep this draft"));
+    }
+
+    #[test]
+    fn header_adds_a_top_edge_and_keeps_the_reply_badge_with_its_text() {
+        let theme = Theme {
+            ascii: false,
+            ..Theme::load()
+        };
+        let mut state = State {
+            project: "/projects/long-folder/zyra-workspace".into(),
+            branch: "main".into(),
+            ..State::default()
+        };
+        state.message(Message::new("assistant", "\n\nServer ready."));
+        for (width, height) in [(96, 22), (42, 12)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+            let lines: Vec<String> = terminal
+                .backend()
+                .buffer()
+                .content
+                .chunks(usize::from(width))
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+                .collect();
+            assert!(lines[0].chars().all(|ch| ch == '─'));
+            assert!(lines[1].contains("Zyra"));
+            assert!(lines[1].contains("zyra-workspace"));
+            assert!(lines[1].contains("main"));
+            assert!(lines.iter().any(|line| line.contains("◈ Server ready.")));
+            if width >= 64 {
+                assert!(lines[1].ends_with("main "));
+            }
+        }
     }
 
     #[test]

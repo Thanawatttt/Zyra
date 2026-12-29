@@ -395,3 +395,10 @@ Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and standard
 Zyra clears the visible terminal and positions the cursor at the top left before entering the alternate screen. It also clears the alternate screen before the first frame.
 
 Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and the standard suite passed (77 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test). The pseudo-terminal test seeds previous shell output and checks the order of startup clears, resize handling, and terminal restoration. Opt-in benchmarks and the real language-server test were not run.
+
+## Terminal header and rotating activity arc
+
+- A thin top edge frames the header. The workspace and branch fit the terminal width, with the branch right-aligned in wider layouts.
+- The borderless working status uses a rotating arc with an ASCII fallback. Completed and streamed replies place the assistant marker next to the first visible line.
+
+Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and standard tests passed (78 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test). Separate 42-column and 100-column pseudo-terminal runs verified the top edge, rotating arc, and reply alignment using a local mock provider. Opt-in benchmarks and the real language-server test were not run.
