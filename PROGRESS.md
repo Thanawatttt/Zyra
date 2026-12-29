@@ -402,3 +402,10 @@ Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and the stan
 - The borderless working status uses a rotating arc with an ASCII fallback. Completed and streamed replies place the assistant marker next to the first visible line.
 
 Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and standard tests passed (78 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test). Separate 42-column and 100-column pseudo-terminal runs verified the top edge, rotating arc, and reply alignment using a local mock provider. Opt-in benchmarks and the real language-server test were not run.
+
+## One-line installation from prebuilt releases
+
+- Added a Bash installer for Linux x86-64 and ARM64 and a PowerShell installer for Windows x64. They resolve the latest release, verify its checksum, and install the executable to a per-user location without invoking Cargo.
+- Version tags build and smoke-test all three release packages and publish one SHA-256 manifest. The README documents both one-line commands and platform coverage.
+
+Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and standard tests passed (78 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test). Actionlint and Bash syntax checks passed. Local Bash fixtures covered both supported architectures, upgrades, checksum rejection and cleanup. PowerShell 7.5.4 on Linux with mocked release downloads covered Windows archive extraction, upgrades, checksum rejection and process PATH. Opt-in benchmarks and real language-server tests were not run.

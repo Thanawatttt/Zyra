@@ -4,29 +4,44 @@
 
 **A native terminal coding agent for your workspace and your LLM endpoint.**
 
-[![Windows releases](https://img.shields.io/github/v/release/Thanawatttt/Zyra?label=Windows%20release&color=2563eb)](https://github.com/Thanawatttt/Zyra/releases)
+[![Releases](https://img.shields.io/github/v/release/Thanawatttt/Zyra?label=release&color=2563eb)](https://github.com/Thanawatttt/Zyra/releases)
 [![CI](https://github.com/Thanawatttt/Zyra/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Thanawatttt/Zyra/actions/workflows/ci.yml)
 [![Rust 1.88+](https://img.shields.io/badge/Rust-1.88%2B-orange)](https://www.rust-lang.org/)
 [![MIT license](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
-[Download](#download-for-windows) · [Configure](#connect-a-model) · [Skills](#install-and-run-a-skill) · [MCP](#connect-an-mcp-server) · [Web search](#enable-web-search) · [Build from source](#build-from-source)
+[Install](#install-a-prebuilt-binary) · [Configure](#connect-a-model) · [Skills](#install-and-run-a-skill) · [MCP](#connect-an-mcp-server) · [Web search](#enable-web-search) · [Build from source](#build-from-source)
 
 </div>
 
 Zyra is written in Rust and uses a Ratatui/Crossterm interface with a background worker for network and workspace operations. It searches and edits files with revision checks and keeps sessions, pastes, and checkpoints in local SQLite.
 
-## Download for Windows
+## Install a prebuilt binary
 
-1. Open [GitHub Releases](https://github.com/Thanawatttt/Zyra/releases) and download the **Windows x64** ZIP, named `zyra-<version>-windows-x86_64.zip`.
-2. Extract the ZIP and open PowerShell in the extracted folder.
-3. Run `--doctor` to find your configuration file, [connect a model](#connect-a-model), then launch Zyra with your project folder.
+The installers download the latest [GitHub Release](https://github.com/Thanawatttt/Zyra/releases), verify its SHA-256 checksum, and install for your user account. Cargo and build tools are optional for these installs.
 
-```powershell
-.\zyra.exe --doctor
-.\zyra.exe --workspace C:\path\to\project
+### Linux x86-64 or ARM64
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Thanawatttt/Zyra/main/scripts/install-release.sh | bash
 ```
 
-To verify your download, run `Get-FileHash -Algorithm SHA256` on the ZIP and compare its hash with the entry in `SHA256SUMS.txt` from the same release.
+Zyra installs to `~/.local/bin/zyra`. If that directory is missing from your `PATH`, add it in your shell profile or run this for the current Bash session.
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+### Windows x64
+
+Run this in PowerShell.
+
+```powershell
+irm https://raw.githubusercontent.com/Thanawatttt/Zyra/main/scripts/install-release.ps1 | iex
+```
+
+Zyra installs to `%USERPROFILE%\.local\bin\zyra.exe`. The installer adds that directory to your user `PATH` and the current PowerShell session.
+
+Run `zyra --doctor` to find the configuration path, [connect a model](#connect-a-model), then launch Zyra with `zyra --workspace <project-folder>`. You can also download and extract the ZIP or tarball directly from [GitHub Releases](https://github.com/Thanawatttt/Zyra/releases).
 
 ## Connect a model
 
@@ -237,7 +252,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-musl.ps1
 
 Run `powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1` to package the available Windows and Linux musl builds into `target/dist` and generate `SHA256SUMS.txt`.
 
-The [Release workflow](.github/workflows/release.yml) runs when a `v*` tag is pushed. It builds and smoke-tests the Windows x64 executable, then publishes the ZIP and checksum to the GitHub Release for that tag. The ZIP name uses the version from `Cargo.toml`.
+The [Release workflow](.github/workflows/release.yml) runs when a `v*` tag is pushed. It builds and smoke-tests the Windows x64, Linux x86-64, and Linux ARM64 binaries, then publishes the archives and a shared checksum manifest. Use a tag matching the version in `Cargo.toml`, for example `v0.1.0`.
 
 </details>
 

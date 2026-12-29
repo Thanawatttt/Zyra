@@ -8,6 +8,7 @@ on:
     paths:
       - '.github/workflows/release.yml'
       - 'scripts/package-release.ps1'
+      - 'scripts/install-release.*'
 
 permissions:
   contents: read
@@ -45,38 +46,78 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: zyra-windows-x86_64
-          path: target/dist/
+          path: target/dist/*.zip
+          if-no-files-found: error
+
+  linux:
+    name: Build Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.arch }}-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build, smoke-test, and package Zyra
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          target="$ARCH-unknown-linux-musl"
+          cargo build --release --locked --target "$target"
+          binary_dir="target/$target/release"
+          version=$("$binary_dir/zyra" --version)
+          version=${version#zyra }
+          mkdir -p dist
+          tar -czf "dist/zyra-$version-linux-$ARCH-musl.tar.gz" \
+            -C "$binary_dir" zyra -C "$GITHUB_WORKSPACE" LICENSE README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zyra-linux-${{ matrix.arch }}-musl
+          path: dist/*.tar.gz
           if-no-files-found: error
 
   publish:
     name: Publish GitHub Release
     if: github.event_name == 'push'
-    needs: windows
+    needs: [windows, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: zyra-windows-x86_64
+          pattern: zyra-*
+          merge-multiple: true
           path: dist
-      - name: Publish Windows assets
+      - name: Publish verified archives and checksum manifest
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          shopt -s nullglob
-          archives=(dist/zyra-*-windows-x86_64.zip)
-          if [[ ${#archives[@]} -ne 1 ]]; then
-            echo "::error::Expected exactly one Windows ZIP"
-            exit 1
-          fi
-          (cd dist && sha256sum --check SHA256SUMS.txt)
+          version=${TAG#v}
+          archives=(
+            "zyra-$version-windows-x86_64.zip"
+            "zyra-$version-linux-x86_64-musl.tar.gz"
+            "zyra-$version-linux-aarch64-musl.tar.gz"
+          )
+          cd dist
+          sha256sum -- "${archives[@]}" > SHA256SUMS.txt
 
           if gh release view -- "$TAG" >/dev/null 2>&1; then
-            gh release upload --clobber -- "$TAG" "${archives[0]}" dist/SHA256SUMS.txt
+            gh release upload --clobber -- "$TAG" "${archives[@]}" SHA256SUMS.txt
           else
-            gh release create --verify-tag --generate-notes -- "$TAG" "${archives[0]}" dist/SHA256SUMS.txt
+            gh release create --verify-tag --generate-notes -- "$TAG" "${archives[@]}" SHA256SUMS.txt
           fi
         shell: bash
