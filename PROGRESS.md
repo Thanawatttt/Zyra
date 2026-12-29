@@ -409,3 +409,5 @@ Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and standard
 - Version tags build and smoke-test all three release packages and publish one SHA-256 manifest. The README documents both one-line commands and platform coverage.
 
 Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and standard tests passed (78 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test). Actionlint and Bash syntax checks passed. Local Bash fixtures covered both supported architectures, upgrades, checksum rejection and cleanup. PowerShell 7.5.4 on Linux with mocked release downloads covered Windows archive extraction, upgrades, checksum rejection and process PATH. Opt-in benchmarks and real language-server tests were not run.
+
+The published `v0.1.0` workflow built and smoke-tested all three targets. After publication, the README's Bash command installed and ran Linux x86-64 Zyra, and the PowerShell command downloaded, verified, and installed the Windows x64 executable using PowerShell on Linux. The published Linux ARM64 checksum and ELF machine type also matched.
