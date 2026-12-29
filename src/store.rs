@@ -148,6 +148,10 @@ impl Store {
              CREATE TABLE IF NOT EXISTS summaries (
                 session TEXT PRIMARY KEY, summary TEXT NOT NULL, updated INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS session_memory (
+                session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                digest TEXT NOT NULL
+             );
              COMMIT;"
         )?;
         if version < 2 {
@@ -221,10 +225,68 @@ impl Store {
     }
 
     pub fn create(&self, workspace: &Path, model: &str, title: &str) -> Result<String> {
+        self.create_with_memory(workspace, model, title, "")
+    }
+
+    pub fn create_with_memory(
+        &self,
+        workspace: &Path,
+        model: &str,
+        title: &str,
+        digest: &str,
+    ) -> Result<String> {
         let session = id();
-        self.db.execute("INSERT INTO sessions (id,title,workspace,model,created,updated) VALUES (?1,?2,?3,?4,?5,?5)",
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("INSERT INTO sessions (id,title,workspace,model,created,updated) VALUES (?1,?2,?3,?4,?5,?5)",
             params![session,title,workspace.to_string_lossy(),model,now()])?;
+        if !digest.is_empty() {
+            tx.execute(
+                "INSERT INTO session_memory VALUES (?1,?2)",
+                params![session, digest],
+            )?;
+        }
+        tx.commit()?;
         Ok(session)
+    }
+
+    pub fn session_memory(&self, session: &str) -> Result<String> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT digest FROM session_memory WHERE session=?1",
+                [session],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    pub fn recent_workspace_turns(&self, workspace: &Path) -> Result<Vec<(String, Message)>> {
+        let mut sessions = self.db.prepare(
+            "SELECT s.id FROM sessions s JOIN messages m ON m.session=s.id
+             WHERE s.workspace=?1 AND s.archived=0 GROUP BY s.id ORDER BY max(m.seq) DESC LIMIT 3",
+        )?;
+        let ids = sessions
+            .query_map([workspace.to_string_lossy()], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut messages = self.db.prepare(
+            "SELECT turn, json_extract(message,'$.role'), substr(json_extract(message,'$.content'),1,1200)
+             FROM messages WHERE session=?1 AND (json_extract(message,'$.role')='user' OR
+             (json_extract(message,'$.role')='assistant' AND coalesce(json_array_length(message,'$.calls'),0)=0))
+             ORDER BY seq DESC LIMIT 32"
+        )?;
+        let mut history = Vec::new();
+        for session in ids.into_iter().rev() {
+            let recent = messages
+                .query_map([session], |row| {
+                    let role: String = row.get(1)?;
+                    let content: String = row.get(2)?;
+                    Ok((row.get(0)?, Message::new(&role, content)))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            history.extend(recent.into_iter().rev());
+        }
+        Ok(history)
     }
 
     pub fn sessions(&self, workspace: Option<&Path>, query: &str) -> Result<Vec<Session>> {
@@ -360,6 +422,10 @@ impl Store {
                 params![new_id, summary, ts],
             )?;
         }
+        tx.execute(
+            "INSERT INTO session_memory SELECT ?2,digest FROM session_memory WHERE session=?1",
+            params![session, new_id],
+        )?;
         tx.execute(
             "INSERT INTO pastes (uid,session,seq,fingerprint,content,line_count,char_count,byte_size,estimated_tokens,language,created_at)
              SELECT lower(hex(randomblob(16))),?2,seq,fingerprint,content,line_count,char_count,byte_size,estimated_tokens,language,created_at
@@ -910,6 +976,40 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_memory_is_scoped_and_follows_session_forks() {
+        let data = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let mut store = Store::open(data.path()).unwrap();
+        let older = store.create(project.path(), "mock", "Earlier").unwrap();
+        let unrelated = store.create(other.path(), "mock", "Other project").unwrap();
+        for (id, text) in [(&older, "Project detail"), (&unrelated, "Unrelated detail")] {
+            store
+                .record(id, id, &Message::new("user", text), Usage::default())
+                .unwrap();
+        }
+        let recent = store.recent_workspace_turns(project.path()).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].1.content, "Project detail");
+        let current = store
+            .create_with_memory(project.path(), "mock", "Current", "Remember project detail")
+            .unwrap();
+        assert!(store.history(&current).unwrap().is_empty());
+        let fork = store.fork(&current, None).unwrap();
+        drop(store);
+        let reopened = Store::open(data.path()).unwrap();
+        assert_eq!(
+            reopened.session_memory(&fork).unwrap(),
+            "Remember project detail"
+        );
+        assert_eq!(
+            reopened.session_memory(&current).unwrap(),
+            "Remember project detail"
+        );
+        assert_eq!(reopened.session_memory(&unrelated).unwrap(), "");
+    }
 
     #[test]
     fn compaction_survives_reopening_and_forking_a_session() {

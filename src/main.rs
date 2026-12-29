@@ -134,6 +134,7 @@ fn real_main() -> Result<()> {
                 title: None,
                 model: model.clone(),
                 yolo: cli.yolo,
+                interactive: false,
             };
             let worker = std::thread::Builder::new()
                 .name("zyra-acp-worker".into())
@@ -190,6 +191,7 @@ fn real_main() -> Result<()> {
         title: cli.session,
         model: cli.model,
         yolo: cli.yolo,
+        interactive,
     };
     let worker = std::thread::Builder::new()
         .name("zyra-worker".into())

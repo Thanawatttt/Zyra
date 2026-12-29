@@ -411,3 +411,11 @@ Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and standard
 Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and standard tests passed (78 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test). Actionlint and Bash syntax checks passed. Local Bash fixtures covered both supported architectures, upgrades, checksum rejection and cleanup. PowerShell 7.5.4 on Linux with mocked release downloads covered Windows archive extraction, upgrades, checksum rejection and process PATH. Opt-in benchmarks and real language-server tests were not run.
 
 The published `v0.1.0` workflow built and smoke-tested all three targets. After publication, the README's Bash command installed and ran Linux x86-64 Zyra, and the PowerShell command downloaded, verified, and installed the Windows x64 executable using PowerShell on Linux. The published Linux ARM64 checksum and ELF machine type also matched.
+
+## Zyra 0.2.5 workspace memory, updates, and startup animation
+
+- Starting a session in a workspace can save a bounded local digest of recent requests and outcomes from the same workspace. The snapshot stays with its session, and `/new --clean` starts without it.
+- The interactive terminal checks for a newer stable GitHub release in the background. Manual and opt-in automatic updates verify the platform archive against the published SHA-256 manifest before replacing the executable.
+- The interactive startup draws a short animated Z and can be dismissed by input.
+
+Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and standard tests passed (82 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test). The mock provider verified the `/new` and `/new --clean` requests. Unit tests verified workspace isolation, reopening and forking memory, update version ordering and checksum validation, archive extraction, and startup animation frames. Opt-in benchmarks and the real language-server test were not run.

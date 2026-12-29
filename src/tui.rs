@@ -261,6 +261,8 @@ struct State {
     model: String,
     mode: usize,
     status: String,
+    update_notice: String,
+    startup: Option<Instant>,
     progress: Option<String>,
     compaction: Option<CompactionActivity>,
     busy: Option<Cancel>,
@@ -314,6 +316,8 @@ impl Default for State {
             model: String::new(),
             mode: 1,
             status: String::new(),
+            update_notice: String::new(),
+            startup: None,
             progress: None,
             compaction: None,
             busy: None,
@@ -464,6 +468,7 @@ impl State {
                 }
             }
             Event::Status(text) => self.status = text,
+            Event::UpdateNotice(text) => self.update_notice = text,
             Event::Error(error) => {
                 if self.status == "Opening session" {
                     self.fatal = Some(error.clone());
@@ -1486,6 +1491,7 @@ pub fn run(
         status: "Opening session".into(),
         mode: 1,
         dirty: true,
+        startup: Some(Instant::now()),
         ..State::default()
     };
     let theme = Theme::load();
@@ -1514,6 +1520,14 @@ pub fn run(
                 use std::io::Write;
                 let _ = io::stdout().write_all(seq.as_bytes());
                 let _ = io::stdout().flush();
+            }
+            if let Some(started) = state.startup {
+                if started.elapsed() >= STARTUP_DURATION {
+                    state.startup = None;
+                    state.dirty = true;
+                } else if last_draw.elapsed() >= Duration::from_millis(35) {
+                    state.dirty = true;
+                }
             }
             if state
                 .compaction
@@ -1544,13 +1558,24 @@ pub fn run(
                 let _ = requests.send(Request::Draft(state.buf.serialize_draft()));
                 state.draft_at = None;
             }
-            let wait = if state.accumulator.pending() || state.busy.is_some() || state.dirty {
+            let wait = if state.accumulator.pending()
+                || state.busy.is_some()
+                || state.dirty
+                || state.startup.is_some()
+            {
                 16
             } else {
                 80
             };
             if event::poll(Duration::from_millis(wait))? {
                 let first = event::read()?;
+                if matches!(
+                    first,
+                    event::Event::Key(_) | event::Event::Paste(_) | event::Event::Mouse(_)
+                ) && state.startup.take().is_some()
+                {
+                    state.dirty = true;
+                }
                 let mut batch = vec![first];
                 while batch.len() < 4096 && event::poll(Duration::ZERO)? {
                     batch.push(event::read()?);
@@ -1950,6 +1975,14 @@ fn footer_line(state: &State, width: usize, theme: Theme) -> Line<'static> {
         String::new()
     };
     for (text, style) in [
+        (
+            fit_text(
+                &sanitize(&state.update_notice).replace('\n', " "),
+                width.saturating_sub(9).min(42),
+                theme.ascii,
+            ),
+            Style::default().fg(theme.cyan),
+        ),
         (model, muted),
         (context_text, context_style),
         (scroll, muted),
@@ -2989,8 +3022,55 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
             }
         }
     }
+    if let Some(started) = state.startup {
+        draw_startup(frame, area, started.elapsed(), theme);
+    }
     if let Some(question) = &state.question {
         draw_question(frame, area, question, &state.paste_cfg, theme);
+    }
+}
+
+const STARTUP_DURATION: Duration = Duration::from_millis(750);
+
+fn draw_startup(frame: &mut ratatui::Frame, area: Rect, elapsed: Duration, theme: Theme) {
+    if area.width < 20 || area.height < 11 || elapsed >= STARTUP_DURATION {
+        return;
+    }
+    const STROKE: &[(u16, u16)] = &[
+        (0, 0),
+        (1, 0),
+        (2, 0),
+        (3, 0),
+        (4, 0),
+        (5, 0),
+        (6, 0),
+        (5, 1),
+        (4, 2),
+        (3, 3),
+        (2, 4),
+        (1, 5),
+        (0, 6),
+        (1, 6),
+        (2, 6),
+        (3, 6),
+        (4, 6),
+        (5, 6),
+        (6, 6),
+    ];
+    let count = (1 + elapsed.as_millis() as usize / 27).min(STROKE.len());
+    let splash = center(area, 18, 9);
+    frame.render_widget(Clear, splash);
+    let pixel = if theme.ascii { "##" } else { "██" };
+    for (step, &(x, y)) in STROKE.iter().take(count).enumerate() {
+        let color = if step + 3 >= count && count < STROKE.len() {
+            theme.cyan
+        } else {
+            theme.purple
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(pixel, Style::default().fg(color))),
+            Rect::new(splash.x + 2 + x * 2, splash.y + 1 + y, 2, 1),
+        );
     }
 }
 
@@ -3540,6 +3620,30 @@ fn modal(
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn startup_draws_a_growing_z() {
+        let theme = Theme {
+            ascii: true,
+            ..Theme::load()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(42, 18)).unwrap();
+        for (elapsed, expected) in [(0, 2), (160, 12), (600, 38), (800, 0)] {
+            terminal
+                .draw(|frame| {
+                    draw_startup(frame, frame.area(), Duration::from_millis(elapsed), theme)
+                })
+                .unwrap();
+            let pixels = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .filter(|cell| cell.symbol() == "#")
+                .count();
+            assert_eq!(pixels, expected);
+        }
+    }
 
     #[test]
     fn editor_moves_over_emoji_and_thai_clusters() {

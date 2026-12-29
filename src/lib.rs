@@ -14,5 +14,6 @@ pub mod subagent;
 pub mod syntax;
 pub mod tools;
 pub mod tui;
+pub mod update;
 pub mod wire;
 pub mod workspace;

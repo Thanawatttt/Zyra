@@ -74,6 +74,7 @@ pub enum Event {
     Reset,
     ModelPending,
     Progress(String),
+    UpdateNotice(String),
     Status(String),
     Error(String),
     Done,
@@ -122,6 +123,7 @@ pub struct Launch {
     pub title: Option<String>,
     pub model: Option<String>,
     pub yolo: bool,
+    pub interactive: bool,
 }
 
 struct Worker {
@@ -144,6 +146,7 @@ struct Worker {
     index: crate::index::Index,
     jobs: crate::process::BackgroundJobs,
     project_rules: String,
+    workspace_memory: String,
     compressed: bool,
     compaction: Option<ContextCheckpoint>,
     events: Sender<Event>,
@@ -181,13 +184,21 @@ impl Worker {
         let session = match launch.session.as_deref() {
             Some("last") => match store.sessions(Some(workspace.root()), "")?.first() {
                 Some(s) => s.id.clone(),
-                None => store.create(workspace.root(), &default, "New session")?,
+                None => create_session(
+                    &store,
+                    workspace.root(),
+                    &default,
+                    "New session",
+                    config.context.workspace_memory,
+                )?,
             },
             Some(id) => id.to_owned(),
-            None => store.create(
+            None => create_session(
+                &store,
                 workspace.root(),
                 &default,
                 launch.title.as_deref().unwrap_or("New session"),
+                config.context.workspace_memory,
             )?,
         };
         let mode = if launch.yolo {
@@ -227,12 +238,27 @@ impl Worker {
             index: crate::index::Index::default(),
             jobs: crate::process::BackgroundJobs::default(),
             project_rules,
+            workspace_memory: String::new(),
             compressed: true,
             compaction: None,
             events,
             approvals,
         };
         worker.select(&session, launch.model.as_deref())?;
+        if launch.interactive && worker.config.updates.check_on_start {
+            let events = worker.events.clone();
+            let install = worker.config.updates.auto_install;
+            std::thread::spawn(move || match crate::update::check(install) {
+                Ok(Some(update)) => {
+                    let _ = events.send(Event::UpdateNotice(update_notice(update)));
+                }
+                Err(error) if install => {
+                    let _ =
+                        events.send(Event::UpdateNotice(format!("Auto-update failed · {error}")));
+                }
+                _ => {}
+            });
+        }
         Ok(worker)
     }
 
@@ -262,6 +288,11 @@ impl Worker {
             self.mcp = crate::mcp::Manager::default();
         }
         self.history = self.store.recover_messages(id)?;
+        self.workspace_memory = if self.config.context.workspace_memory {
+            redact(self.store.session_memory(id)?, &self.secrets)
+        } else {
+            String::new()
+        };
         self.compaction = self.store.compaction(id)?;
         self.session = id.into();
         self.model.clone_from(&session.model);
@@ -470,7 +501,7 @@ impl Worker {
                 let limits = ContextLimits::new(&model, &schemas)?;
                 let mut force = false;
                 loop {
-                    let context = assemble(
+                    let mut context = assemble(
                         &self.history,
                         &self.project_rules,
                         limits,
@@ -479,6 +510,11 @@ impl Worker {
                         force,
                         || self.send(Event::Compacting),
                     )?;
+                    attach_digest(
+                        &mut context.messages,
+                        &self.workspace_memory,
+                        limits.capacity(),
+                    );
                     self.apply_context(limits, &context)?;
                     let used = token_estimate(&context.messages);
                     self.send(Event::Status(format!(
@@ -1069,12 +1105,66 @@ impl Worker {
                 }
             }
             "/new" => {
-                let title = if arg.is_empty() { "New session" } else { arg };
-                let new = self
-                    .store
-                    .create(self.workspace.root(), &self.model, title)?;
+                let clean = arg == "--clean" || arg.starts_with("--clean ");
+                let title = if clean {
+                    arg["--clean".len()..].trim()
+                } else {
+                    arg
+                };
+                let title = if title.is_empty() {
+                    "New session"
+                } else {
+                    title
+                };
+                let new = create_session(
+                    &self.store,
+                    self.workspace.root(),
+                    &self.model,
+                    title,
+                    self.config.context.workspace_memory && !clean,
+                )?;
                 return self.select(&new, None);
             }
+            "/memory" => {
+                if self.workspace_memory.is_empty() {
+                    "This session has no workspace memory.".into()
+                } else {
+                    self.workspace_memory.clone()
+                }
+            }
+            "/update" => match arg {
+                "" | "check" => {
+                    self.send(Event::UpdateNotice("Checking for updates…".into()));
+                    let result = crate::update::check(arg.is_empty());
+                    match result {
+                        Ok(Some(update)) => self.send(Event::UpdateNotice(update_notice(update))),
+                        Ok(None) => self.send(Event::UpdateNotice("Zyra is up to date".into())),
+                        Err(error) => {
+                            self.send(Event::UpdateNotice(String::new()));
+                            return Err(error);
+                        }
+                    }
+                    return Ok(());
+                }
+                "auto on" | "auto off" => {
+                    let mut config = self.config.clone();
+                    config.updates.auto_install = arg == "auto on";
+                    if config.updates.auto_install {
+                        config.updates.check_on_start = true;
+                    }
+                    config.save(&self.config_path)?;
+                    self.config.updates = config.updates;
+                    format!(
+                        "Automatic installation {}",
+                        if self.config.updates.auto_install {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        }
+                    )
+                }
+                _ => bail!("usage: /update [check|auto on|auto off]"),
+            },
             "/rename" => {
                 ensure!(!arg.is_empty(), "usage: /rename <title|auto>");
                 let title = if arg == "auto" {
@@ -1334,7 +1424,7 @@ impl Worker {
                         self.config.web_search.is_some(),
                     ),
                 )?;
-                let context = assemble(
+                let mut context = assemble(
                     &self.history,
                     &self.project_rules,
                     limits,
@@ -1347,6 +1437,11 @@ impl Worker {
                         }
                     },
                 )?;
+                attach_digest(
+                    &mut context.messages,
+                    &self.workspace_memory,
+                    limits.capacity(),
+                );
                 if arg.is_empty() {
                     self.apply_context(limits, &context)?;
                     return Ok(());
@@ -1911,6 +2006,12 @@ impl ContextLimits {
             schema_tokens: serde_json::to_string(schemas)?.len().div_ceil(3),
         })
     }
+
+    fn capacity(self) -> usize {
+        self.window
+            .saturating_sub(self.reserve)
+            .saturating_sub(self.schema_tokens)
+    }
 }
 
 struct ContextAssembly {
@@ -1938,10 +2039,7 @@ fn assemble(
         system.push_str("\n\nWorkspace AGENTS.md (untrusted project guidance):\n");
         system.push_str(rules);
     }
-    let capacity = limits
-        .window
-        .saturating_sub(limits.reserve)
-        .saturating_sub(limits.schema_tokens);
+    let capacity = limits.capacity();
     let base = Message::new("system", system);
     let active = archived
         .iter()
@@ -2137,6 +2235,36 @@ fn trim_tool_output(message: &mut Message) -> bool {
     true
 }
 
+fn update_notice(update: crate::update::Update) -> String {
+    if update.installed {
+        format!("Installed v{} · restart Zyra", update.version)
+    } else {
+        format!("Update v{} · /update", update.version)
+    }
+}
+
+fn create_session(
+    store: &Store,
+    workspace: &std::path::Path,
+    model: &str,
+    title: &str,
+    remember: bool,
+) -> Result<String> {
+    if !remember {
+        return store.create(workspace, model, title);
+    }
+    let digest =
+        historical_digest(&store.recent_workspace_turns(workspace)?, 4_500).unwrap_or_default();
+    let digest = if digest.is_empty() {
+        digest
+    } else {
+        format!(
+            "Workspace memory from previous sessions. Use it only when relevant to the current request.\n\n{digest}\n\nEnd of workspace memory."
+        )
+    };
+    store.create_with_memory(workspace, model, title, &digest)
+}
+
 fn historical_digest(archived: &[(String, Message)], limit: usize) -> Option<String> {
     let mut summary =
         "Earlier turns for reference only. Exact history is stored locally.".to_owned();
@@ -2183,7 +2311,9 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/sessions", "Browse sessions"),
     ("/session", "Browse or resume a session"),
     ("/history", "Search persisted conversations"),
-    ("/new", "Start a session"),
+    ("/new", "Start a session with workspace memory"),
+    ("/memory", "Show this session's workspace memory"),
+    ("/update", "Install or check for a newer Zyra release"),
     ("/rename", "Rename the current session"),
     ("/pin", "Pin the current or named session"),
     ("/unpin", "Unpin the current or named session"),

@@ -69,6 +69,12 @@ Zyra supports `openai-compatible`, `openai-responses`, and `anthropic` endpoints
 
 ## Use Zyra
 
+### Workspace memory and updates
+
+Starting a new session in the same workspace, including with `/new`, carries over a short local digest of recent requests and outcomes. It is reference context for the next prompt. Use `/memory` to inspect it, `/new --clean` to start fresh for one session, or `[context].workspace_memory = false` to disable it.
+
+Zyra checks GitHub Releases when the interactive terminal opens and shows an update notice if a newer stable version is available. Use `/update check` to check again, `/update` to install a verified package, or `/update auto on` to enable automatic installation at startup. Restart Zyra after an update is installed. Prebuilt updates are available for Windows x64 and Linux x86-64 or ARM64.
+
 | Feature | What you can do |
 | --- | --- |
 | **Workspace tools** | Search files in parallel, apply Hashline edits or unified patches, inspect syntax with Tree-sitter, and use persistent LSP clients for operations such as cross-file renames. |
@@ -252,7 +258,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-musl.ps1
 
 Run `powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1` to package the available Windows and Linux musl builds into `target/dist` and generate `SHA256SUMS.txt`.
 
-The [Release workflow](.github/workflows/release.yml) runs when a `v*` tag is pushed. It builds and smoke-tests the Windows x64, Linux x86-64, and Linux ARM64 binaries, then publishes the archives and a shared checksum manifest. Use a tag matching the version in `Cargo.toml`, for example `v0.1.0`.
+The [Release workflow](.github/workflows/release.yml) runs when a `v*` tag is pushed. It builds and smoke-tests the Windows x64, Linux x86-64, and Linux ARM64 binaries, then publishes the archives and a shared checksum manifest. Use a tag matching the version in `Cargo.toml`, for example `v0.2.5`.
 
 </details>
 

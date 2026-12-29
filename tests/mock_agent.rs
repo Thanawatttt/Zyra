@@ -156,14 +156,31 @@ fn skill_prompt_resumes_after_the_user_answers_an_agent_question() {
                             }),
                         )],
                     );
-                } else {
+                } else if step == 1 {
                     assert_eq!(last["tool_call_id"], "question-1");
                     let result: Value = serde_json::from_str(content).unwrap();
                     assert_eq!(result["answer"], "Windows x64");
                     complete(connection, "Review complete.", &[]);
+                } else {
+                    let messages = request["messages"].as_array().unwrap();
+                    assert_eq!(
+                        messages
+                            .iter()
+                            .filter(|message| message["role"] == "user")
+                            .count(),
+                        1
+                    );
+                    if step == 2 {
+                        assert!(content.contains("Workspace memory from previous sessions"));
+                        assert!(content.contains("Review complete."));
+                        assert!(content.ends_with("Continue my work"));
+                    } else {
+                        assert_eq!(content, "Start clean");
+                    }
+                    complete(connection, "Ready.", &[]);
                 }
             },
-            2,
+            4,
         );
     });
     let (request, inbox) = mpsc::channel();
@@ -177,6 +194,7 @@ fn skill_prompt_resumes_after_the_user_answers_an_agent_question() {
         title: None,
         model: None,
         yolo: false,
+        interactive: false,
     };
     let worker = thread::spawn(move || agent::run(launch, inbox, event, approvals));
     request
@@ -205,6 +223,32 @@ fn skill_prompt_resumes_after_the_user_answers_an_agent_question() {
         }
     }
     assert!(displayed);
+    for (new_session, prompt) in [
+        ("/new", "Continue my work"),
+        ("/new --clean", "Start clean"),
+    ] {
+        request.send(Request::Slash(new_session.into())).unwrap();
+        loop {
+            match outbox.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Event::Ready { history, .. } => {
+                    assert!(history.is_empty());
+                    break;
+                }
+                Event::Error(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
+        request
+            .send(Request::Prompt(prompt.into(), Cancel::default()))
+            .unwrap();
+        loop {
+            match outbox.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Event::Done => break,
+                Event::Error(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
+    }
     drop(request);
     worker.join().unwrap();
     server.join().unwrap();

@@ -13,6 +13,12 @@ use std::{
 fn pseudo_terminal_renders_and_restores_after_resize() {
     let workspace = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
+    std::fs::create_dir(data.path().join("zyra")).unwrap();
+    std::fs::write(
+        data.path().join("zyra/config.toml"),
+        "[updates]\ncheck_on_start = false\n",
+    )
+    .unwrap();
     let mut master = -1;
     let mut slave = -1;
     let mut initial = libc::winsize {

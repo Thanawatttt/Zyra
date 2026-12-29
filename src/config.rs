@@ -47,6 +47,7 @@ pub struct Config {
     pub models: BTreeMap<String, Model>,
     pub retry: Retry,
     pub context: ContextConfig,
+    pub updates: UpdateConfig,
     pub permissions: Permissions,
     pub process_policy: ProcessPolicy,
     pub hooks: Hooks,
@@ -261,6 +262,7 @@ pub struct ContextConfig {
     pub auto_compact: bool,
     pub compact_threshold: f64,
     pub preserve_recent_turns: usize,
+    pub workspace_memory: bool,
 }
 
 impl Default for ContextConfig {
@@ -269,6 +271,23 @@ impl Default for ContextConfig {
             auto_compact: true,
             compact_threshold: 0.85,
             preserve_recent_turns: 8,
+            workspace_memory: true,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    pub check_on_start: bool,
+    pub auto_install: bool,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            check_on_start: true,
+            auto_install: false,
         }
     }
 }
