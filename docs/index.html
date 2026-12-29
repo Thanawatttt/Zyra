@@ -3,352 +3,210 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>zyra — native terminal coding agent</title>
-  <link rel="icon" type="image/svg+xml" href="logo.svg?v=5">
-  <meta name="description" content="A native Rust terminal coding agent with Hashline revision-checked edits, first-time setup, @ file & image attachments, background task notifications, MCP, and SearXNG / DuckDuckGo / Brave search.">
-  <link rel="stylesheet" href="styles.css?v=5">
+  <title>Zyra — Native terminal coding agent</title>
+  <link rel="icon" type="image/svg+xml" href="logo.svg?v=6">
+  <meta name="description" content="A fast, revision-safe terminal coding agent built in Rust with first-time setup, @ file & image attachments, autonomous /goal & todos, smart subagents, and background task timers.">
+  <link rel="stylesheet" href="styles.css?v=6">
 </head>
 <body>
-  <div class="term-bg-dots" aria-hidden="true"></div>
-  <div class="term-scanlines" aria-hidden="true"></div>
-  <canvas id="term-canvas" aria-hidden="true"></canvas>
-
   <div class="nav-wrap">
     <header class="nav">
       <a class="brand" href="index.html">
-        <img class="brand-logo" src="logo.svg?v=5" width="24" height="24" alt="Zyra logo">
-        <span>zyra<span class="brand-prompt">@v0.2.5:~$</span></span>
+        <img class="brand-logo" src="logo.svg?v=6" width="24" height="24" alt="Zyra">
+        <span>Zyra</span>
       </a>
       <nav class="nav-links">
-        <a href="#demo">[demo]</a>
-        <a href="#features">[features]</a>
-        <a href="#modes">[modes]</a>
-        <a href="#benchmarks">[bench]</a>
-        <a class="keep-mobile" href="docs.html">[docs]</a>
-        <a class="nav-cta" href="https://github.com/Thanawatttt/Zyra" target="_blank" rel="noreferrer">github ↗</a>
+        <a href="#features">Features</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a class="keep-mobile" href="docs.html">Docs</a>
+        <a class="nav-cta" href="https://github.com/Thanawatttt/Zyra" target="_blank" rel="noreferrer">GitHub</a>
       </nav>
     </header>
   </div>
 
   <main class="wrap">
-    <!-- Hero Neofetch Terminal Window -->
     <section class="hero">
-      <div class="term-window">
-        <div class="term-topbar">
-          <div class="term-dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
-          <span>zyra — rust-native coding agent — 110×32</span>
-          <span class="c-green">● ready</span>
-        </div>
+      <div class="version-pill">
+        <span class="version-dot"></span>
+        <span>v0.2.5 · Rust · Windows &amp; Linux</span>
+      </div>
+      <h1>Terminal coding agent,<br>built in Rust.</h1>
+      <p class="hero-sub">
+        Connect any OpenAI-compatible, Responses, or Anthropic endpoint.
+        Revision-checked edits, autonomous goals, smart subagents, and local SQLite durability in one binary.
+      </p>
+      <div class="actions">
+        <a class="btn btn-primary" href="docs.html">Get started</a>
+        <a class="btn btn-secondary" href="https://github.com/Thanawatttt/Zyra/releases" target="_blank" rel="noreferrer">Releases</a>
+      </div>
 
+      <div class="install">
+        <div class="install-tabs" role="tablist">
+          <button class="tab active" type="button" data-install-tab="linux">Linux x64 / ARM64</button>
+          <button class="tab" type="button" data-install-tab="windows">Windows x64</button>
+          <button class="tab" type="button" data-install-tab="cargo">Source</button>
+        </div>
+        <div class="install-row">
+          <code id="install-command">curl -fsSL https://raw.githubusercontent.com/Thanawatttt/Zyra/main/scripts/install-release.sh | bash</code>
+          <button class="copy-btn" type="button" data-copy="install-command">Copy</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="preview">
+      <div class="term">
+        <div class="term-bar">
+          <div class="dots"><span class="dot"></span><span class="dot"></span><span class="dot"></span></div>
+          <div class="term-tabs" role="tablist">
+            <button class="term-tab active" type="button" data-term-tab="goal">Goal &amp; Todo</button>
+            <button class="term-tab" type="button" data-term-tab="setup">First-time Setup</button>
+            <button class="term-tab" type="button" data-term-tab="attach">@ Attach</button>
+            <button class="term-tab" type="button" data-term-tab="bg">Background Tasks</button>
+          </div>
+        </div>
         <div class="term-body">
-          <div class="neofetch">
-            <div class="pixel-z-box" title="Click to replay pixel-Z draw animation">
-              <canvas id="hero-pixel-z" width="84" height="84" aria-label="Pixel gradient Z logo"></canvas>
+          <div class="term-pane active" data-term-pane="goal">
+            <div class="goal-box">
+              <div class="c-muted" style="margin-bottom:4px;">Agent Goal &amp; Todo · <span class="c-green">██████</span><span class="c-muted">░░░░ 2/3 (67%)</span></div>
+              <div><span class="c-amber">Goal:</span> Ship multi-provider web search</div>
+              <div class="c-green">[✓] 1. Extend config.rs for SearXNG &amp; DuckDuckGo</div>
+              <div class="c-cyan">[●] 2. Add local mock HTTP tests</div>
+              <div class="c-muted">[ ] 3. Update PROGRESS.md</div>
             </div>
-            <div>
-              <h1 class="hero-h1"><span class="grad">zyra</span> — revision-safe coding agent<br>built natively for your terminal.</h1>
-              <div class="kv-grid">
-                <span class="kv-k">version</span><span class="kv-v">0.2.5 (windows x64 · linux x64 / arm64)</span>
-                <span class="kv-k">stack</span><span class="kv-v">Rust 1.88+ · Ratatui · Crossterm · SQLite WAL · Tree-sitter (11)</span>
-                <span class="kv-k">models</span><span class="kv-v">openai-compatible · openai-responses · anthropic · /models live fetch</span>
-                <span class="kv-k">search</span><span class="kv-v">searxng (json) · duckduckgo (html) · brave search</span>
-                <span class="kv-k">tools</span><span class="kv-v">hashline · @attach (file/img) · bg tasks + wakeup · mcp · acp</span>
-              </div>
-              <div class="palette-row" aria-hidden="true">
-                <span class="swatch" style="background:#67e8f9;"></span>
-                <span class="swatch" style="background:#60a5fa;"></span>
-                <span class="swatch" style="background:#818cf8;"></span>
-                <span class="swatch" style="background:#c084fc;"></span>
-                <span class="swatch" style="background:#86efac;"></span>
-                <span class="swatch" style="background:#fcd375;"></span>
-                <span class="swatch" style="background:#fb923c;"></span>
-                <span class="swatch" style="background:#f87171;"></span>
-              </div>
+            <div><span class="c-blue">●</span> Running <code>cargo test --locked</code> in parallel verification subagent…</div>
+          </div>
+
+          <div class="term-pane" data-term-pane="setup">
+            <div class="c-cyan">First-time setup · /setup</div>
+            <div>Provider &nbsp; <span class="c-white">&lt; openai-compatible &gt;</span></div>
+            <div>Base URL &nbsp; <span class="c-white">https://api.openai.com/v1</span></div>
+            <div>API Key &nbsp;&nbsp; <span class="c-muted">••••••••••••••••••</span> <span class="c-muted">(credentials.env · 0600)</span></div>
+            <div class="c-green">✓ Fetched 18 live models from /models (Ctrl+F)</div>
+            <div>Model &nbsp;&nbsp;&nbsp;&nbsp; <span class="c-blue">› gpt-4.1</span></div>
+          </div>
+
+          <div class="term-pane" data-term-pane="attach">
+            <div class="c-cyan">Attach file · @src/</div>
+            <div><span class="c-blue">› src/agent.rs</span> <span class="c-muted">· 108 KB</span></div>
+            <div>&nbsp; src/provider.rs <span class="c-muted">· 46 KB</span></div>
+            <div>&nbsp; mock.png <span class="c-amber">· img</span></div>
+            <div style="margin-top:8px;">
+              <span class="c-green">›</span> Review <span class="chip">File: agent.rs</span> and compare with <span class="chip">Image: mock.png</span>
             </div>
           </div>
 
-          <div class="install-block">
-            <div class="install-tabs">
-              <div class="tabs-left">
-                <button class="tab-btn active" type="button" data-install-tab="linux">linux (bash)</button>
-                <button class="tab-btn" type="button" data-install-tab="windows">windows (powershell)</button>
-                <button class="tab-btn" type="button" data-install-tab="cargo">source (cargo)</button>
-              </div>
-              <span class="c-dim" style="font-size:0.74rem;">sha256 verified</span>
-            </div>
-            <div class="install-line">
-              <code id="install-command">curl -fsSL https://raw.githubusercontent.com/Thanawatttt/Zyra/main/scripts/install-release.sh | bash</code>
-              <button class="copy-btn" type="button" data-copy="install-command">[copy]</button>
-            </div>
+          <div class="term-pane" data-term-pane="bg">
+            <div><span class="c-green">● execute</span> <span class="c-white">cargo build --profile release --locked</span></div>
+            <div class="c-muted">&nbsp; └ Background task job-1 · running · timeout 1h 00m</div>
+            <div style="margin-top:10px;"><span class="c-cyan">◜</span> <span class="c-amber">job-1 · cargo build --profile release</span> <span class="c-muted">· 12m 34s / 1h 00m</span></div>
+            <div class="c-muted" style="font-size:0.78rem;">When finished, output is archived and Zyra wakes the agent automatically.</div>
           </div>
 
-          <!-- Interactive mini-shell -->
-          <div class="shell-box">
-            <div class="shell-output" id="shell-output"></div>
-            <form class="shell-form" id="shell-form" autocomplete="off">
-              <span class="shell-prefix">zyra@web:~$</span>
-              <input class="shell-input" id="shell-input" type="text" placeholder="type 'help', 'features', 'setup', 'attach', 'search', 'bench', or 'clear'…" aria-label="Interactive terminal prompt">
-            </form>
-            <div class="shell-chips">
-              <button class="chip-btn" type="button" data-run-cmd="help">help</button>
-              <button class="chip-btn" type="button" data-run-cmd="setup">setup</button>
-              <button class="chip-btn" type="button" data-run-cmd="attach">attach</button>
-              <button class="chip-btn" type="button" data-run-cmd="search">search</button>
-              <button class="chip-btn" type="button" data-run-cmd="bench">bench</button>
-              <button class="chip-btn" type="button" data-run-cmd="modes">modes</button>
-              <button class="chip-btn" type="button" data-run-cmd="clear">clear</button>
-            </div>
-          </div>
-
-          <div class="hero-actions">
-            <a class="tbtn primary" href="docs.html">open docs →</a>
-            <a class="tbtn" href="https://github.com/Thanawatttt/Zyra/releases" target="_blank" rel="noreferrer">releases (v0.2.5)</a>
-            <a class="tbtn" href="https://github.com/Thanawatttt/Zyra" target="_blank" rel="noreferrer">source code ↗</a>
+          <div class="term-prompt">
+            <span><span class="c-blue">Auto</span> · gpt-4.1 · 18.4k / 128k (14%)</span>
+            <span>/setup · /goal · @ attach · Ctrl+T session · Ctrl+O details</span>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- Interactive TUI Preview -->
-    <section class="section" id="demo">
-      <div class="section-label"><strong>tui_preview</strong><span>interactive session views</span></div>
-
-      <div class="pane">
-        <span class="pane-title">─ zyra tui ─</span>
-        <div class="tui-tabs">
-          <button class="tui-tab active" type="button" data-tui-tab="setup">[1] /setup</button>
-          <button class="tui-tab" type="button" data-tui-tab="attach">[2] @attach</button>
-          <button class="tui-tab" type="button" data-tui-tab="diff">[3] hashline</button>
-          <button class="tui-tab" type="button" data-tui-tab="tasks">[4] bg tasks</button>
-        </div>
-
-        <div class="tui-screen" id="tui-screen">
-          <div class="tui-pane active" data-tui-pane="setup">
-            <div class="tui-modal tui-stagger">
-              <div class="c-cyan" style="font-weight:700;margin-bottom:6px;">┌ First-time setup · Zyra ────────────────────────────────────┐</div>
-              <div class="c-muted">  Configure provider, API key, and model (Esc to skip).</div>
-              <div>  Provider    <span class="c-cyan">&lt; openai-compatible &gt;</span></div>
-              <div>  Base URL    <span class="c-white">https://api.openai.com/v1</span></div>
-              <div>  API Key     <span class="c-muted">••••••••••••••••••••••••</span>  <span class="c-dim">(credentials.env · 0600)</span></div>
-              <div>              <span class="c-blue">[ Fetch models ]</span>  <span class="c-dim">Ctrl+F</span></div>
-              <div><span class="c-blue">› Model</span>       <span class="c-white">gpt-4.1</span><span class="blink"></span>  <span class="c-dim">(3/18)</span></div>
-              <div class="c-green">  ✓ Fetched 18 models · ↑↓ and Enter to select</div>
-              <div>              <span class="c-green">[ Save &amp; Start ]</span>  <span class="c-dim">Ctrl+S</span></div>
-            </div>
-          </div>
-
-          <div class="tui-pane" data-tui-pane="attach">
-            <div class="tui-modal tui-stagger" style="max-width:460px;">
-              <div class="c-cyan" style="font-weight:700;margin-bottom:4px;">Attach file · @src/</div>
-              <div><span class="c-blue">› src/agent.rs</span>   <span class="c-dim">108 KB</span></div>
-              <div>  src/provider.rs <span class="c-dim">46 KB</span></div>
-              <div>  <span class="c-cyan">assets/</span>         <span class="c-dim">dir</span></div>
-              <div>  mock.png        <span class="c-amber">img · PNG</span></div>
-            </div>
-            <div class="tui-composer tui-stagger">
-              <span class="prompt-arrow">›</span> Review <span class="pill">File: agent.rs</span> and compare layout with <span class="pill">Image: mock.png</span> <span class="blink"></span>
-            </div>
-          </div>
-
-          <div class="tui-pane" data-tui-pane="diff">
-            <div class="tui-stagger"><span class="c-white">● edit</span>  <span class="c-cyan">src/provider.rs</span></div>
-            <div class="c-red tui-stagger">- 243:9f21 | let timeout = Duration::from_secs(15);</div>
-            <div class="c-green tui-stagger">+ 243:4c83 | let timeout = Duration::from_secs(45);</div>
-            <div class="c-dim tui-stagger">└ Checkpoint cp-7f4a21 · /diff cp-7f4a21 · /undo</div>
-            <div class="tui-composer tui-stagger">
-              <span class="prompt-arrow">›</span> <span class="c-dim">Ask anything, type / for commands, or @ to attach files…</span> <span class="blink"></span>
-            </div>
-          </div>
-
-          <div class="tui-pane" data-tui-pane="tasks">
-            <div class="tui-stagger"><span class="c-white">● execute</span>  <span class="c-cyan">cargo test --locked</span> <span class="c-amber">(background · timeout 300s)</span></div>
-            <div class="c-dim tui-stagger">└ Started task job-1 · wakes agent automatically on completion</div>
-            <div class="tui-stagger"><span class="c-green">✓</span> <span class="c-white">Task job-1 finished</span> · <span class="c-green">exit 0</span> · <span class="c-muted">14.2s</span></div>
-            <div class="c-blue tui-stagger">● All 88 unit tests and 3 mock-agent tests passed.</div>
-            <div class="tui-composer tui-stagger">
-              <span class="prompt-arrow">›</span> <span class="c-dim">Follow up or Shift+Tab to switch mode…</span> <span class="blink"></span>
-            </div>
-          </div>
-
-          <div class="tui-status-bar">
-            <span><span class="c-cyan" id="tui-arc">⠋</span> click mode to preview composer border:</span>
-            <div>
-              <button class="mode-btn" type="button" data-mode-color="#fb923c" style="--mc:#fb923c;">Plan</button>
-              <button class="mode-btn" type="button" data-mode-color="#94a3b8" style="--mc:#94a3b8;">Ask</button>
-              <button class="mode-btn" type="button" data-mode-color="#86efac" style="--mc:#86efac;">Edit</button>
-              <button class="mode-btn active" type="button" data-mode-color="#60a5fa" style="--mc:#60a5fa;">Auto</button>
-              <button class="mode-btn" type="button" data-mode-color="#f87171" style="--mc:#f87171;">YOLO</button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Features Grid -->
     <section class="section" id="features">
-      <div class="section-label"><strong>features</strong><span>10 built-in modules · zero external runtime</span></div>
-
-      <div class="feat-grid">
-        <article class="pane feat-pane">
-          <span class="pane-title">─ 01 · first-time setup ─</span>
-          <p>Runs automatically on first interactive launch (or via <code>/setup</code>). Enter Base URL &amp; API Key, fetch live models with <code>Ctrl+F</code>, filter with arrows, and save privately to <code>credentials.env</code> (mode <code>0600</code> on Unix). Leave key blank for local Ollama.</p>
-          <div class="feat-meta">/setup · /models · /config · Ctrl+F · Ctrl+S</div>
-        </article>
-
-        <article class="pane feat-pane">
-          <span class="pane-title blue">─ 02 · @ picker &amp; attachments ─</span>
-          <p>Type <code>@</code> to browse folders off the UI thread and drill into subdirectories. Attach UTF-8 files (≤512 KiB, secret-redacted) or PNG/JPEG/WebP/GIF images (≤10 MiB, Base64 multimodal for OpenAI &amp; Anthropic).</p>
-          <div class="feat-meta">@dir/ · /attach &lt;path&gt; · /image &lt;path&gt;</div>
-        </article>
-
-        <article class="pane feat-pane">
-          <span class="pane-title amber">─ 03 · timeouts &amp; background tasks ─</span>
-          <p><code>execute</code> / <code>verify</code> support <code>timeout_ms</code> up to 1 hour. Run slow builds with <code>background=true</code> returning a <code>task_id</code>. When done, Zyra archives output and wakes the agent automatically.</p>
-          <div class="feat-meta">/bg --timeout 5m · /jobs · /kill · task tool</div>
-        </article>
-
-        <article class="pane feat-pane">
-          <span class="pane-title green">─ 04 · hashline revision edits ─</span>
-          <p>Every write verifies full BLAKE3 file revisions and short line anchors before touching disk. View colored signed diffs inline, inspect <code>/diff</code>, and revert or reapply through the SQLite checkpoint journal.</p>
-          <div class="feat-meta">BLAKE3 · apply_patch · /undo · /redo · /rewind</div>
-        </article>
-
-        <article class="pane feat-pane">
-          <span class="pane-title violet">─ 05 · multi-provider web search ─</span>
-          <p>Switch search backends in <code>[web_search]</code>: self-hosted <strong>SearXNG</strong> JSON API, zero-key <strong>DuckDuckGo</strong> HTML fetch, or <strong>Brave Search</strong> — with safe URL filtering and clear challenge reporting.</p>
-          <div class="feat-meta">type = "searxng" | "duckduckgo" | "brave"</div>
-        </article>
-
-        <article class="pane feat-pane">
-          <span class="pane-title">─ 06 · smart paste &amp; conpty safe ─</span>
-          <p>Large pastes collapse into compact pills with virtualized line-range previews, inline editing, disk spill past threshold, OSC 52 copy, and burst-paste protection for Windows ConPTY, SSH, and tmux.</p>
-          <div class="feat-meta">10k+ lines · /paste · OSC 52 · undo/redo</div>
-        </article>
-
-        <article class="pane feat-pane">
-          <span class="pane-title blue">─ 07 · tree-sitter ast &amp; lsp ─</span>
-          <p>Bundled grammars for 11 languages power fast symbol indexing and structural replacement, paired with persistent LSP clients for cross-file renames and incremental import dependency ranking.</p>
-          <div class="feat-meta">/symbols · /lsp · /index · /deps</div>
-        </article>
-
-        <article class="pane feat-pane">
-          <span class="pane-title green">─ 08 · skills, mcp &amp; acp server ─</span>
-          <p>Run reusable Markdown workflows with <code>/skill run</code>, call persistent stdio MCP servers bounded by permission modes, or expose Zyra as a JSON-RPC 2.0 stdio ACP server via <code>--acp</code>.</p>
-          <div class="feat-meta">/skills · /mcp tools · --acp</div>
-        </article>
-
-        <article class="pane feat-pane">
-          <span class="pane-title amber">─ 09 · sqlite sessions &amp; compaction ─</span>
-          <p>Sessions, pastes, tool ledger claims, and checkpoints live in local SQLite. Pin, archive, fork, search, export, auto-compact at 85% budget, and carry workspace memory into new sessions (<code>/new --clean</code> to reset).</p>
-          <div class="feat-meta">/compact preview · /fork · /memory · /new --clean</div>
-        </article>
-
-        <article class="pane feat-pane">
-          <span class="pane-title violet">─ 10 · verified auto-updates ─</span>
-          <p>Background release checks notify when a newer stable GitHub Release ships. Manual and opt-in auto-updates verify the SHA-256 manifest before replacing the executable safely.</p>
-          <div class="feat-meta">/update · /update auto on · SHA-256</div>
-        </article>
+      <div class="section-head">
+        <h2>Everything you need, nothing in the way</h2>
+        <p>Focused native tooling with local SQLite persistence and strict permission boundaries.</p>
+      </div>
+      <div class="grid">
+        <div class="card">
+          <h3>First-time setup</h3>
+          <p>Enter URL and API key, fetch live models with <code>Ctrl+F</code>, and save keys privately in <code>credentials.env</code>. Leave blank for Ollama.</p>
+        </div>
+        <div class="card">
+          <h3>Files, images &amp; <code>@</code> picker</h3>
+          <p>Type <code>@</code> to browse folders off the UI thread. Attach UTF-8 files (≤512 KiB) or PNG/JPEG/WebP/GIF images (≤10 MiB).</p>
+        </div>
+        <div class="card">
+          <h3>Autonomous <code>/goal</code> &amp; Todo box</h3>
+          <p>Run <code>/goal &lt;objective&gt;</code> to let the agent plan its own checklist and keep working until every step is done and verified.</p>
+        </div>
+        <div class="card">
+          <h3>Smart subagents</h3>
+          <p>Isolated <code>research</code>, <code>review</code>, <code>verify</code>, and <code>coder</code> roles with strict budgets and parallel read-only fan-out.</p>
+        </div>
+        <div class="card">
+          <h3>Timeouts &amp; live task timer</h3>
+          <p>Set command timeouts up to 1 hour. Background tasks show live elapsed minutes above the composer and wake the agent on finish.</p>
+        </div>
+        <div class="card">
+          <h3>Hashline edits &amp; checkpoints</h3>
+          <p>Every write verifies BLAKE3 revisions and short anchors before touching disk. Inspect with <code>/diff</code>, revert with <code>/undo</code>.</p>
+        </div>
+        <div class="card">
+          <h3>Multi-provider web search</h3>
+          <p>Use self-hosted <code>searxng</code>, zero-key <code>duckduckgo</code>, or <code>brave</code> with safe URL filtering and clear challenge errors.</p>
+        </div>
+        <div class="card">
+          <h3>Thai token optimizer</h3>
+          <p>Locally trims invisible zero-width chars, elongation, and polite filler from Thai prose while leaving code blocks and URLs untouched.</p>
+        </div>
+        <div class="card">
+          <h3>Skills, MCP, LSP &amp; ACP</h3>
+          <p>Run Markdown skills, connect stdio MCP servers, rename via LSP, or launch Zyra as an ACP JSON-RPC server (<code>--acp</code>).</p>
+        </div>
       </div>
     </section>
 
-    <!-- Permission Modes -->
-    <section class="section" id="modes">
-      <div class="section-label"><strong>permission_modes</strong><span>Shift+Tab to cycle · /mode to pick</span></div>
-
-      <div class="modes-grid">
-        <div class="pane mode-pane"><span class="pane-title orange">Plan</span>Read-only exploration; blocks edits, commands, and MCP launches.</div>
-        <div class="pane mode-pane"><span class="pane-title muted">Ask</span>Prompts with Hashline diffs before edits and previews before commands.</div>
-        <div class="pane mode-pane"><span class="pane-title green">Edit</span>Auto-accepts ordinary edits; prompts for commands and deletes.</div>
-        <div class="pane mode-pane"><span class="pane-title blue">Auto</span>Accepts edits and programs listed in <code>auto_programs</code>.</div>
-        <div class="pane mode-pane"><span class="pane-title red">YOLO</span>Skips prompts; revision, path, and denied-program guards stay on.</div>
+    <section class="section">
+      <div class="section-head">
+        <h2>Permission modes</h2>
+        <p>Cycle anytime with <code>Shift+Tab</code>. Revision, path, and denied-program checks stay active in every mode.</p>
+      </div>
+      <div class="modes">
+        <div class="mode-item"><span class="mdot orange"></span><strong>Plan</strong> read-only</div>
+        <div class="mode-item"><span class="mdot grey"></span><strong>Ask</strong> prompt edits &amp; cmds</div>
+        <div class="mode-item"><span class="mdot green"></span><strong>Edit</strong> auto-edit, prompt cmds</div>
+        <div class="mode-item"><span class="mdot blue"></span><strong>Auto</strong> allowlisted cmds</div>
+        <div class="mode-item"><span class="mdot red"></span><strong>YOLO</strong> skip prompts</div>
       </div>
     </section>
 
-    <!-- Release Benchmarks -->
     <section class="section" id="benchmarks">
-      <div class="section-label"><strong>benchmarks</strong><span>release build · windows 11 x86-64 msvc · rustc 1.100.0</span></div>
-
-      <div class="pane bench-pane" id="bench-pane">
-        <span class="pane-title green">─ tests/benchmarks.rs (--release --ignored) ─</span>
-        <div class="bench-head">
-          <div>
-            <button class="filter-btn active" type="button" data-bench-filter="all">[all]</button>
-            <button class="filter-btn" type="button" data-bench-filter="speed">[latency]</button>
-            <button class="filter-btn" type="button" data-bench-filter="throughput">[throughput]</button>
-            <button class="filter-btn" type="button" data-bench-filter="storage">[storage]</button>
-          </div>
-          <a href="docs.html#benchmarks" class="c-muted" style="font-size:0.78rem;">all 16 rows →</a>
-        </div>
-
-        <div class="bench-list">
-          <div class="bench-row" data-bench-cat="speed">
-            <span>Warm CLI launch (--version mean)</span>
-            <div class="bench-bar-track"><div class="bench-bar-fill" style="--w:84%;"></div></div>
-            <span class="bench-val">14.88 ms</span>
-          </div>
-          <div class="bench-row" data-bench-cat="speed">
-            <span>Workspace traversal (1,000 files)</span>
-            <div class="bench-bar-track"><div class="bench-bar-fill" style="--w:94%;"></div></div>
-            <span class="bench-val">5.41 ms</span>
-          </div>
-          <div class="bench-row" data-bench-cat="throughput">
-            <span>Full-workspace search (miss)</span>
-            <div class="bench-bar-track"><div class="bench-bar-fill" style="--w:78%;"></div></div>
-            <span class="bench-val">144.22 MiB/s</span>
-          </div>
-          <div class="bench-row" data-bench-cat="throughput">
-            <span>Base64 image encoding (1 MiB × 20)</span>
-            <div class="bench-bar-track"><div class="bench-bar-fill" style="--w:92%;"></div></div>
-            <span class="bench-val">443.26 MiB/s</span>
-          </div>
-          <div class="bench-row" data-bench-cat="speed">
-            <span>In-memory Hashline edit mean</span>
-            <div class="bench-bar-track"><div class="bench-bar-fill" style="--w:97%;"></div></div>
-            <span class="bench-val">11.35 µs</span>
-          </div>
-          <div class="bench-row" data-bench-cat="speed">
-            <span>Unified patch apply mean</span>
-            <div class="bench-bar-track"><div class="bench-bar-fill" style="--w:98%;"></div></div>
-            <span class="bench-val">10.20 µs</span>
-          </div>
-          <div class="bench-row" data-bench-cat="speed">
-            <span>Smart Paste 10k-line collapse</span>
-            <div class="bench-bar-track"><div class="bench-bar-fill" style="--w:95%;"></div></div>
-            <span class="bench-val">0.44 ms</span>
-          </div>
-          <div class="bench-row" data-bench-cat="storage">
-            <span>SQLite restore (300 messages)</span>
-            <div class="bench-bar-track"><div class="bench-bar-fill" style="--w:93%;"></div></div>
-            <span class="bench-val">3.55 ms</span>
-          </div>
-          <div class="bench-row" data-bench-cat="storage">
-            <span>Checkpoint edit / redo cycle</span>
-            <div class="bench-bar-track"><div class="bench-bar-fill" style="--w:86%;"></div></div>
-            <span class="bench-val">6.52 / 6.50 ms</span>
-          </div>
-          <div class="bench-row" data-bench-cat="throughput">
-            <span>Output compression (360 KB → 111 B)</span>
-            <div class="bench-bar-track"><div class="bench-bar-fill" style="--w:96%;"></div></div>
-            <span class="bench-val">2.84 ms</span>
-          </div>
-        </div>
+      <div class="section-head">
+        <h2>Release benchmarks</h2>
+        <p>Measured locally on Windows 11 x86-64 MSVC with <code>rustc 1.100.0</code>.</p>
+      </div>
+      <div class="table-wrap">
+        <table class="table">
+          <thead>
+            <tr><th>Operation</th><th>Result</th><th>Workload</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Warm CLI launch</td><td class="num">14.88 ms</td><td class="desc">Mean of 20 <code>--version</code> runs</td></tr>
+            <tr><td>Workspace traversal</td><td class="num">5.41 ms</td><td class="desc">1,000 generated <code>.rs</code> files</td></tr>
+            <tr><td>Full-workspace search</td><td class="num">144.22 MiB/s</td><td class="desc">Parallel miss across 1,000 files</td></tr>
+            <tr><td>In-memory Hashline edit</td><td class="num">11.35 µs</td><td class="desc">Mean of 3,000 iterations</td></tr>
+            <tr><td>Unified patch apply</td><td class="num">10.20 µs</td><td class="desc">Mean of 1,000 iterations</td></tr>
+            <tr><td>Base64 image encoding</td><td class="num">443.26 MiB/s</td><td class="desc">1 MiB × 20 iterations</td></tr>
+            <tr><td>Smart Paste 10k lines</td><td class="num">0.44 ms</td><td class="desc">Collapse (preview 67.60 µs)</td></tr>
+            <tr><td>SQLite message restore</td><td class="num">3.55 ms</td><td class="desc">300 stored messages</td></tr>
+            <tr><td>Output compression</td><td class="num">2.84 ms</td><td class="desc">360 KB → 111 bytes</td></tr>
+          </tbody>
+        </table>
       </div>
     </section>
   </main>
 
   <footer class="footer">
     <div class="wrap footer-inner">
-      <span><span class="c-cyan">zyra</span> v0.2.5 │ MIT License │ windows x64 · linux x64/arm64</span>
+      <span>Zyra v0.2.5 · MIT License</span>
       <div class="footer-links">
-        <a href="docs.html">docs</a>
-        <a href="https://github.com/Thanawatttt/Zyra/blob/main/ARCHITECTURE.md" target="_blank" rel="noreferrer">architecture</a>
-        <a href="https://github.com/Thanawatttt/Zyra/blob/main/CHANGELOG.md" target="_blank" rel="noreferrer">changelog</a>
-        <a href="https://github.com/Thanawatttt/Zyra/blob/main/PROGRESS.md" target="_blank" rel="noreferrer">progress</a>
-        <a href="https://github.com/Thanawatttt/Zyra/releases" target="_blank" rel="noreferrer">releases</a>
+        <a href="docs.html">Docs</a>
+        <a href="https://github.com/Thanawatttt/Zyra/blob/main/ARCHITECTURE.md" target="_blank" rel="noreferrer">Architecture</a>
+        <a href="https://github.com/Thanawatttt/Zyra/blob/main/CHANGELOG.md" target="_blank" rel="noreferrer">Changelog</a>
+        <a href="https://github.com/Thanawatttt/Zyra/releases" target="_blank" rel="noreferrer">Releases</a>
       </div>
     </div>
   </footer>
 
-  <script src="app.js?v=5"></script>
+  <script src="app.js?v=6"></script>
 </body>
 </html>
