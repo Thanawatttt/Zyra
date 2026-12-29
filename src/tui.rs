@@ -423,6 +423,7 @@ struct State {
     update_notice: String,
     startup: Option<Instant>,
     progress: Option<String>,
+    thinking_preview: Option<String>,
     compaction: Option<CompactionActivity>,
     busy: Option<Cancel>,
     busy_started: Option<Instant>,
@@ -486,6 +487,7 @@ impl Default for State {
             update_notice: String::new(),
             startup: None,
             progress: None,
+            thinking_preview: None,
             compaction: None,
             busy: None,
             busy_started: None,
@@ -628,14 +630,29 @@ impl State {
                 if !text.trim().is_empty() {
                     self.status = "Responding".into();
                     self.progress = None;
+                    self.thinking_preview = None;
                 }
                 self.stream.push_str(&text);
             }
             Event::Reset => {
                 self.stream.clear();
                 self.progress = None;
+                self.thinking_preview = None;
             }
-            Event::ModelPending => self.status = "Waiting for model".into(),
+            Event::ModelPending => {
+                self.status = "Thinking".into();
+                self.thinking_preview = None;
+            }
+            Event::Reasoning(text) => {
+                let clean = sanitize(&text)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !clean.is_empty() {
+                    self.status = "Thinking".into();
+                    self.thinking_preview = Some(clean);
+                }
+            }
             Event::Progress(text) => {
                 let text = activity_update(&text);
                 if !text.is_empty() {
@@ -650,6 +667,7 @@ impl State {
                 }
                 self.status = "Needs attention".into();
                 self.progress = None;
+                self.thinking_preview = None;
                 self.approval_command = false;
                 self.compaction = None;
                 self.message(Message::new("error", error));
@@ -661,6 +679,7 @@ impl State {
                 self.question = None;
                 self.stream.clear();
                 self.progress = None;
+                self.thinking_preview = None;
                 if self.status != "Needs attention" {
                     self.status = "Ready".into();
                 }
@@ -674,6 +693,7 @@ impl State {
             }
             Event::Question { prompt, reply } => {
                 self.progress = None;
+                self.thinking_preview = None;
                 self.question = Some(QuestionBox {
                     prompt,
                     reply,
@@ -2451,22 +2471,13 @@ fn activity_line(state: &State, width: usize, theme: Theme) -> Line<'static> {
         return Line::from(spans);
     }
 
-    let status = match compaction
-        .or(state.progress.as_deref())
-        .unwrap_or(&state.status)
-    {
-        "" | "Ready" | "Working" => "Getting started",
-        other => other,
-    };
     let elapsed_ms = state
         .busy_started
         .map_or(0, |started| started.elapsed().as_millis() as u64);
     let time = format_elapsed(elapsed_ms);
-    let label = sanitize(status).replace('\n', " ");
-    spans.push(Span::raw(fit_text(&label, available, theme.ascii)));
+    let mut details = Vec::new();
     if compaction.is_none() {
-        let mut remaining = available.saturating_sub(label.width());
-        let mut details = vec![format!(" · {time}")];
+        details.push(format!(" · {time}"));
         if let Some((job, received_at)) = state.running_jobs.first() {
             let live_ms = job
                 .elapsed_ms
@@ -2474,6 +2485,49 @@ fn activity_line(state: &State, width: usize, theme: Theme) -> Line<'static> {
             details.push(format!(" · bg {} {}", job.id, format_elapsed(live_ms)));
         }
         details.push(" · Esc interrupts".into());
+    }
+    let min_time_w = details.first().map_or(0, |d| d.width());
+    if compaction.is_none()
+        && state.progress.is_none()
+        && let Some(thought) = state.thinking_preview.as_deref()
+    {
+        let head = if theme.ascii {
+            "Thinking - "
+        } else {
+            "Thinking · "
+        };
+        let label_budget = available.saturating_sub(min_time_w).max(head.width() + 4);
+        let max_thought = label_budget.saturating_sub(head.width()).max(4);
+        let shown = fit_text(
+            &sanitize(thought).replace('\n', " "),
+            max_thought,
+            theme.ascii,
+        );
+        let used = head.width() + shown.width();
+        spans.push(Span::styled(head, Style::default().fg(theme.cyan)));
+        spans.push(Span::styled(shown, muted.add_modifier(Modifier::ITALIC)));
+        let mut remaining = available.saturating_sub(used);
+        for detail in details {
+            if detail.width() > remaining {
+                break;
+            }
+            remaining -= detail.width();
+            spans.push(Span::styled(detail, muted));
+        }
+        return Line::from(spans);
+    }
+
+    let status = match compaction
+        .or(state.progress.as_deref())
+        .unwrap_or(&state.status)
+    {
+        "" | "Ready" | "Working" => "Thinking",
+        other => other,
+    };
+    let label = sanitize(status).replace('\n', " ");
+    spans.push(Span::raw(fit_text(&label, available, theme.ascii)));
+    if compaction.is_none() {
+        let mut remaining = available.saturating_sub(label.width());
         for detail in details {
             if detail.width() > remaining {
                 break;
@@ -2735,19 +2789,13 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
         && !state.task_pane
         && (!state.goal.is_empty() || !state.tasks.is_empty())
         && area.height >= 12;
-    let todo_rows = if show_todo_box {
-        if area.width < 52 {
+    let todo_height = if show_todo_box {
+        let content_rows = if area.width < 52 {
             1
         } else {
-            let goal_row = usize::from(!state.goal.is_empty());
-            let task_rows = state.tasks.len().min(4);
-            (goal_row + task_rows).max(1)
-        }
-    } else {
-        0
-    };
-    let todo_height = if show_todo_box {
-        (todo_rows as u16 + 2).min(
+            1 + state.tasks.len().min(4)
+        };
+        (content_rows as u16 + 1).min(
             area.height
                 .saturating_sub(header_height + 6 + activity_height),
         )
@@ -3258,18 +3306,26 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
                     format!("Todo {done}/{total}"),
                     Style::default().fg(theme.cyan).add_modifier(Modifier::BOLD),
                 ));
-                for (idx, task) in state.tasks.iter().enumerate().take(6) {
+                for task in state.tasks.iter().take(6) {
                     let st = task_status(task);
                     let (mark, color) = task_badge(st, theme);
                     let title = sanitize(task["title"].as_str().unwrap_or_default());
-                    lines.push(Line::styled(
-                        fit_text(
-                            &format!("{mark} {}. {title}", idx + 1),
-                            inner_w,
-                            theme.ascii,
+                    let style = match st {
+                        "done" => Style::default()
+                            .fg(theme.muted)
+                            .add_modifier(Modifier::CROSSED_OUT),
+                        "in_progress" => Style::default()
+                            .fg(Color::Reset)
+                            .add_modifier(Modifier::BOLD),
+                        _ => Style::default().fg(color),
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("{mark} "), Style::default().fg(color)),
+                        Span::styled(
+                            fit_text(&title, inner_w.saturating_sub(2), theme.ascii),
+                            style,
                         ),
-                        Style::default().fg(color),
-                    ));
+                    ]));
                 }
             }
         }
@@ -3338,7 +3394,7 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
         );
     }
 
-    if todo_height >= 3 {
+    if todo_height >= 2 {
         draw_todo_box(frame, todo_area, state, theme);
     }
 
@@ -3952,19 +4008,15 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
 const STARTUP_DURATION: Duration = Duration::from_millis(750);
 
 fn task_status(task: &serde_json::Value) -> &str {
-    match task["status"].as_str() {
-        Some(s @ ("pending" | "in_progress" | "done" | "skipped")) => s,
-        _ if task["done"] == true => "done",
-        _ => "pending",
-    }
+    crate::tools::normalize_todo_status(task)
 }
 
 fn task_badge(status: &str, theme: Theme) -> (&'static str, Color) {
     match status {
-        "done" => (if theme.ascii { "[x]" } else { "[✓]" }, theme.green),
-        "in_progress" => (if theme.ascii { "[~]" } else { "[●]" }, theme.cyan),
-        "skipped" => (if theme.ascii { "[-]" } else { "[−]" }, theme.muted),
-        _ => ("[ ]", theme.muted),
+        "done" => (if theme.ascii { "x" } else { "✓" }, theme.green),
+        "in_progress" => (if theme.ascii { ">" } else { "●" }, theme.cyan),
+        "skipped" => (if theme.ascii { "-" } else { "−" }, theme.muted),
+        _ => (if theme.ascii { "o" } else { "○" }, theme.muted),
     }
 }
 
@@ -3973,8 +4025,8 @@ fn progress_bar(done: usize, total: usize, width: usize, ascii: bool) -> String 
         return String::new();
     }
     let filled = (done * width + total / 2) / total;
-    let filled_ch = if ascii { "#" } else { "█" };
-    let empty_ch = if ascii { "-" } else { "░" };
+    let filled_ch = if ascii { "#" } else { "━" };
+    let empty_ch = if ascii { "-" } else { "─" };
     format!(
         "{}{}",
         filled_ch.repeat(filled.min(width)),
@@ -3983,114 +4035,185 @@ fn progress_bar(done: usize, total: usize, width: usize, ascii: bool) -> String 
 }
 
 fn draw_todo_box(frame: &mut ratatui::Frame, area: Rect, state: &State, theme: Theme) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
     let total = state.tasks.len();
     let done = state
         .tasks
         .iter()
         .filter(|t| task_status(t) == "done")
         .count();
-    let pct = (done * 100).checked_div(total).unwrap_or(0);
-    let inner_w = usize::from(area.width.saturating_sub(4));
-    let title = if area.width < 52 {
-        if total > 0 {
-            format!(" Todo {done}/{total} ")
-        } else {
-            " Goal ".into()
-        }
-    } else if total > 0 {
-        let bar = progress_bar(done, total, 10, theme.ascii);
-        format!(" Agent Goal & Todo · {bar} {done}/{total} ({pct}%) · /todo box ")
+    let skipped = state
+        .tasks
+        .iter()
+        .filter(|t| task_status(t) == "skipped")
+        .count();
+    let all_resolved = total > 0 && done + skipped == total;
+    let rule_color = if all_resolved {
+        theme.green
     } else {
-        " Agent Goal · /goal clear ".into()
+        theme.border_dim
     };
+    let rule = if theme.ascii { "-" } else { "─" };
+    let total_w = usize::from(area.width);
+    let inner_w = total_w.saturating_sub(2);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(usize::from(area.height));
 
-    let mut lines: Vec<Line<'static>> = Vec::new();
+    // Minimal hairline divider — no heavy 4-sided box.
+    lines.push(Line::styled(
+        rule.repeat(total_w),
+        Style::default().fg(rule_color),
+    ));
+
+    if area.height < 2 {
+        frame.render_widget(Paragraph::new(lines), area);
+        return;
+    }
+
     if area.width < 52 {
-        let text = if let Some(active) = state
+        let counter = if total > 0 {
+            format!(" {done}/{total}")
+        } else {
+            String::new()
+        };
+        let (mark, color, text) = if let Some(active) = state
             .tasks
             .iter()
             .find(|t| task_status(t) == "in_progress")
             .or_else(|| state.tasks.iter().find(|t| task_status(t) == "pending"))
         {
-            let (mark, color) = task_badge(task_status(active), theme);
-            Line::styled(
-                format!(
-                    "{mark} {}",
-                    sanitize(active["title"].as_str().unwrap_or_default())
-                ),
-                Style::default().fg(color),
-            )
-        } else {
-            Line::styled(sanitize(&state.goal), Style::default().fg(theme.amber))
-        };
-        lines.push(text);
-    } else {
-        if !state.goal.is_empty() {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    "Goal: ",
-                    Style::default()
-                        .fg(theme.amber)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    preview(&sanitize(&state.goal), inner_w.saturating_sub(6)).to_owned(),
-                    Style::default().fg(Color::Reset),
-                ),
-            ]));
-        }
-        let max_items = usize::from(
-            area.height
-                .saturating_sub(2 + u16::from(!state.goal.is_empty())),
-        );
-        // Prefer showing active/pending items first when list overflows
-        let start = if total > max_items {
-            state
-                .tasks
-                .iter()
-                .position(|t| task_status(t) == "in_progress")
-                .or_else(|| state.tasks.iter().position(|t| task_status(t) == "pending"))
-                .unwrap_or(0)
-                .saturating_sub(1)
-                .min(total.saturating_sub(max_items))
-        } else {
-            0
-        };
-        for (offset, task) in state.tasks.iter().enumerate().skip(start).take(max_items) {
-            let st = task_status(task);
-            let (mark, color) = task_badge(st, theme);
-            let text = format!(
-                "{mark} {}. {}",
-                offset + 1,
-                sanitize(task["title"].as_str().unwrap_or_default())
-            );
-            lines.push(Line::styled(
-                preview(&text, inner_w).to_owned(),
-                Style::default()
-                    .fg(color)
-                    .add_modifier(if st == "in_progress" {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    }),
-            ));
-        }
-    }
-
-    frame.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .title(title)
-                .borders(Borders::ALL)
-                .border_type(theme.border())
-                .border_style(Style::default().fg(if total > 0 && done == total {
+            let st = task_status(active);
+            let (m, c) = task_badge(st, theme);
+            (m, c, sanitize(active["title"].as_str().unwrap_or_default()))
+        } else if !state.goal.is_empty() {
+            (
+                if theme.ascii { "*" } else { "●" },
+                if all_resolved {
                     theme.green
                 } else {
-                    theme.border_dim
-                })),
+                    theme.amber
+                },
+                sanitize(&state.goal),
+            )
+        } else {
+            (
+                if theme.ascii { "x" } else { "✓" },
+                theme.green,
+                "Done".to_owned(),
+            )
+        };
+        let prefix = format!(" {mark} ");
+        let max_text = total_w
+            .saturating_sub(prefix.width() + counter.width() + 1)
+            .max(4);
+        let shown = fit_text(&text, max_text, theme.ascii);
+        let gap = total_w.saturating_sub(prefix.width() + shown.width() + counter.width() + 1);
+        lines.push(Line::from(vec![
+            Span::styled(prefix, Style::default().fg(color)),
+            Span::styled(shown, Style::default().fg(Color::Reset)),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(counter, Style::default().fg(theme.muted)),
+        ]));
+        frame.render_widget(Paragraph::new(lines), area);
+        return;
+    }
+
+    // Header row: status dot + goal (or "Plan") on left, slim bar + done/total on right.
+    let max_items = usize::from(area.height.saturating_sub(2));
+    let hidden = total.saturating_sub(max_items);
+    let mut right_parts = Vec::new();
+    if total > 0 {
+        right_parts.push(progress_bar(done, total, 6, theme.ascii));
+        right_parts.push(format!(" {done}/{total}"));
+        if skipped > 0 {
+            right_parts.push(format!(" · {skipped} skip"));
+        }
+        if hidden > 0 {
+            right_parts.push(format!(" · +{hidden}"));
+        }
+    }
+    let right_text = right_parts.concat();
+    let (hdr_mark, hdr_color) = if all_resolved {
+        (if theme.ascii { "x" } else { "✓" }, theme.green)
+    } else if state.tasks.iter().any(|t| task_status(t) == "in_progress") {
+        (if theme.ascii { ">" } else { "●" }, theme.cyan)
+    } else {
+        (if theme.ascii { "*" } else { "●" }, theme.amber)
+    };
+    let heading = if !state.goal.is_empty() {
+        sanitize(&state.goal)
+    } else {
+        "Plan".to_owned()
+    };
+    let hdr_prefix = format!(" {hdr_mark} ");
+    let left_budget = total_w
+        .saturating_sub(hdr_prefix.width() + right_text.width() + 2)
+        .max(8);
+    let heading_shown = fit_text(&heading, left_budget, theme.ascii);
+    let left_used = hdr_prefix.width() + heading_shown.width();
+    let gap = total_w.saturating_sub(left_used + right_text.width() + 1);
+    let mut header_spans = vec![
+        Span::styled(hdr_prefix, Style::default().fg(hdr_color)),
+        Span::styled(
+            heading_shown,
+            Style::default()
+                .fg(Color::Reset)
+                .add_modifier(Modifier::BOLD),
         ),
-        area,
-    );
+    ];
+    if !right_text.is_empty() {
+        header_spans.push(Span::raw(" ".repeat(gap)));
+        header_spans.push(Span::styled(
+            right_text,
+            Style::default().fg(if all_resolved {
+                theme.green
+            } else {
+                theme.muted
+            }),
+        ));
+    }
+    lines.push(Line::from(header_spans));
+
+    // Task rows: clean single glyph + text, centered on the active item when overflowing.
+    let start = if total > max_items && max_items > 0 {
+        state
+            .tasks
+            .iter()
+            .position(|t| task_status(t) == "in_progress")
+            .or_else(|| state.tasks.iter().position(|t| task_status(t) == "pending"))
+            .unwrap_or(0)
+            .saturating_sub(1)
+            .min(total.saturating_sub(max_items))
+    } else {
+        0
+    };
+    for task in state.tasks.iter().skip(start).take(max_items) {
+        let st = task_status(task);
+        let (mark, color) = task_badge(st, theme);
+        let title = sanitize(task["title"].as_str().unwrap_or_default());
+        let text_style = match st {
+            "done" => Style::default()
+                .fg(theme.muted)
+                .add_modifier(if theme.ascii {
+                    Modifier::empty()
+                } else {
+                    Modifier::CROSSED_OUT
+                }),
+            "in_progress" => Style::default()
+                .fg(Color::Reset)
+                .add_modifier(Modifier::BOLD),
+            "skipped" => Style::default().fg(theme.muted),
+            _ => Style::default().fg(Color::Reset),
+        };
+        let shown = fit_text(&title, inner_w.saturating_sub(3), theme.ascii);
+        lines.push(Line::from(vec![
+            Span::styled(format!("   {mark} "), Style::default().fg(color)),
+            Span::styled(shown, text_style),
+        ]));
+    }
+
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn draw_setup(
@@ -5225,7 +5348,8 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(indicator.contains("Waiting for model"));
+        assert!(indicator.contains("Thinking"));
+        assert!(!indicator.contains("Waiting for model"));
         assert!(!indicator.contains('─'));
         let old_arc = activity_line(&state, 42, theme).spans[0].clone();
         state.anim_tick += 2;
@@ -5907,16 +6031,29 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(rendered.contains("Agent Goal & Todo"));
-        assert!(rendered.contains("1/3 (33%)"));
         assert!(rendered.contains("Ship Todo Box"));
+        assert!(rendered.contains("1/3"));
         assert!(rendered.contains("Add store column"));
         assert!(rendered.contains("Wire todo tool"));
         assert!(rendered.contains("Run tests"));
+        // Minimal borderless redesign removes noisy title/brackets/percent chrome.
+        assert!(!rendered.contains("Agent Goal & Todo"));
+        assert!(!rendered.contains("(33%)"));
+        assert!(!rendered.contains("/todo box"));
+        assert!(!rendered.contains("[✓]"));
 
         // Narrow terminal stays compact without panicking
         let mut narrow = Terminal::new(TestBackend::new(40, 16)).unwrap();
         narrow.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let narrow_out: String = narrow
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(narrow_out.contains("Wire todo tool"));
+        assert!(narrow_out.contains("1/3"));
 
         // Side pane also renders Goal and Todo progress
         state.task_pane = true;
@@ -5930,6 +6067,53 @@ mod tests {
             .collect();
         assert!(pane_out.contains("Todo 1/3"));
         assert!(pane_out.contains("Ship Todo Box"));
+    }
+
+    #[test]
+    fn activity_shows_live_reasoning_preview_and_clears_on_delta() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        let (requests, _) = std::sync::mpsc::channel();
+        let mut state = State {
+            busy: Some(Cancel::default()),
+            busy_started: Some(Instant::now()),
+            anim_tick: 2,
+            ..State::default()
+        };
+        let theme = Theme::load();
+        assert!(state.event(Event::ModelPending, &requests));
+        assert!(state.event(
+            Event::Reasoning("Checking llama.toml settings".into()),
+            &requests
+        ));
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("Thinking"));
+        assert!(rendered.contains("Checking llama.toml settings"));
+        assert!(state.messages.is_empty());
+
+        // Replaces with newer thought
+        assert!(state.event(Event::Reasoning("Updating todo status".into()), &requests));
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("Updating todo status"));
+        assert!(!rendered.contains("Checking llama.toml settings"));
+
+        // Real answer delta clears live reasoning preview
+        assert!(state.event(Event::Delta("Here is the fix.".into()), &requests));
+        assert!(state.thinking_preview.is_none());
+        assert_eq!(state.status, "Responding");
     }
 
     #[test]

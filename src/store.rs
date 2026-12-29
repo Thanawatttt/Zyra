@@ -551,6 +551,15 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_plan(&self, session: &str, goal: &str, tasks: &[Value]) -> Result<()> {
+        let count = self.db.execute(
+            "UPDATE sessions SET goal=?2,tasks=?3,updated=?4 WHERE id=?1",
+            params![session, goal.trim(), serde_json::to_string(tasks)?, now()],
+        )?;
+        ensure!(count == 1, "session not found");
+        Ok(())
+    }
+
     pub fn rename(&self, session: &str, name: &str) -> Result<()> {
         self.db.execute(
             "UPDATE sessions SET title=?2,updated=?3 WHERE id=?1",

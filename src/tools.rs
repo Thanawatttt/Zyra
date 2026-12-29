@@ -17,6 +17,133 @@ use std::{
 };
 
 const READ_ONLY: &[&str] = &["explore", "search", "read"];
+pub const MAX_TODOS: usize = 50;
+
+pub fn normalize_todo_status(item: &Value) -> &'static str {
+    match item["status"].as_str() {
+        Some("pending") => "pending",
+        Some("in_progress") => "in_progress",
+        Some("done") => "done",
+        Some("skipped") => "skipped",
+        _ if item["done"] == true => "done",
+        _ => "pending",
+    }
+}
+
+pub fn normalize_todos(raw: Vec<Value>) -> (Vec<Value>, u64) {
+    let mut used_ids = HashSet::new();
+    let mut max_id = 0u64;
+    for item in &raw {
+        if let Some(id) = item["id"].as_u64().filter(|&id| id > 0) {
+            max_id = max_id.max(id);
+        }
+    }
+    let mut next_id = max_id.saturating_add(1).max(1);
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let Some(title_raw) = item["title"].as_str() else {
+            continue;
+        };
+        let title = preview(title_raw.trim(), 200);
+        if title.is_empty() {
+            continue;
+        }
+        let id = match item["id"]
+            .as_u64()
+            .filter(|&id| id > 0 && used_ids.insert(id))
+        {
+            Some(existing) => existing,
+            None => {
+                while used_ids.contains(&next_id) {
+                    next_id = next_id.saturating_add(1);
+                }
+                let assigned = next_id;
+                next_id = next_id.saturating_add(1);
+                used_ids.insert(assigned);
+                assigned
+            }
+        };
+        let status = normalize_todo_status(&item);
+        out.push(json!({
+            "id": id,
+            "title": title,
+            "status": status,
+            "done": status == "done",
+        }));
+    }
+    (out, next_id)
+}
+
+fn parse_todo_status(value: &Value) -> Result<&'static str> {
+    match value.as_str() {
+        Some("pending") => Ok("pending"),
+        Some("in_progress") => Ok("in_progress"),
+        Some("done") => Ok("done"),
+        Some("skipped") => Ok("skipped"),
+        _ => bail!("todo status must be pending, in_progress, done, or skipped"),
+    }
+}
+
+fn parse_todo_title(value: &Value) -> Result<String> {
+    let raw = value.as_str().context("todo title must be a string")?;
+    let trimmed = preview(raw.trim(), 200);
+    ensure!(!trimmed.is_empty(), "todo title must not be empty");
+    Ok(trimmed.to_owned())
+}
+
+fn locate_todo(tasks: &[Value], op: &Value) -> Result<usize> {
+    let has_id = op.get("id").is_some_and(|v| !v.is_null());
+    let has_index = op.get("index").is_some_and(|v| !v.is_null());
+    ensure!(
+        has_id != has_index,
+        "todo op requires either id or 1-based index (not both)"
+    );
+    if has_id {
+        let target_id = op["id"]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .context("todo id must be a positive integer")?;
+        tasks
+            .iter()
+            .position(|t| t["id"].as_u64() == Some(target_id))
+            .with_context(|| format!("todo id {target_id} not found"))
+    } else {
+        let index = op["index"]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .context("todo index must be a positive integer (1-based)")?;
+        let idx = usize::try_from(index - 1).context("todo index out of range")?;
+        ensure!(idx < tasks.len(), "todo index {index} not found");
+        Ok(idx)
+    }
+}
+
+fn reject_pipeline_native_command(
+    program: &str,
+    stage: &Value,
+    idx: usize,
+    total_stages: usize,
+) -> Result<()> {
+    let Some(hint) = process::native_tool_redirect(program) else {
+        return Ok(());
+    };
+    if idx == 0 || total_stages == 1 {
+        bail!("blocked {program}: {hint}");
+    }
+    let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let lower = base.to_ascii_lowercase();
+    let name = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if matches!(name, "sed" | "gsed") {
+        let args = stage["args"].as_array().into_iter().flatten();
+        let is_inplace = args.filter_map(Value::as_str).any(|a| {
+            a == "-i" || a.starts_with("-i") || a == "--in-place" || a.starts_with("--in-place=")
+        });
+        if is_inplace {
+            bail!("blocked {program} in-place edit: {hint}");
+        }
+    }
+    Ok(())
+}
 
 pub fn schemas(with_mcp: bool, with_web_search: bool) -> Vec<Value> {
     let string = json!({"type":"string"});
@@ -34,14 +161,14 @@ pub fn schemas(with_mcp: bool, with_web_search: bool) -> Vec<Value> {
             json!({"path":string,"revision":string,"operations":array,"files":array}),vec![]),
         ("refactor","Replace a unique AST symbol (symbol,text), or rename via configured LSP (operation=lsp_rename,line,column,new_name). Full revision required. Positions are one-based Unicode characters.",
             json!({"path":string,"revision":string,"symbol":string,"text":string,"operation":{"enum":["replace_symbol","lsp_rename"]},"line":integer,"column":integer,"new_name":string}),vec!["path","revision"]),
-        ("execute","Run a direct executable or stages pipeline ({program,args}[]) without a shell. Set timeout_ms (default 120000, up to 3600000) to wait longer. For long-running commands, set background=true to return a task_id immediately; you are notified automatically when it finishes.",
+        ("execute","Run a direct executable or stages pipeline ({program,args}[]) without a shell; file commands like sed, grep, awk, cat, head, tail, find, and ls are blocked (use read, search, explore, edit, or refactor). Set timeout_ms (default 120000, up to 3600000) to wait longer. Set background=true to return a task_id immediately and be notified when it finishes.",
             json!({"program":string,"args":{"type":"array","items":string},"stages":array,"cwd":string,"timeout_ms":integer,"stdin":string,"background":boolean}),vec![]),
         ("verify","Run a verification command and return compressed stdout/stderr with exit status. Set timeout_ms (up to 3600000) for long builds/tests.",
             json!({"program":string,"args":{"type":"array","items":string},"cwd":string,"timeout_ms":integer}),vec!["program"]),
         ("task","List, inspect, or kill background command tasks started with execute background=true or /bg.",
             json!({"operation":{"enum":["list","status","kill"]},"id":string}),vec![]),
-        ("todo","Self-plan your session goal and todo checklist (shown live to the user). Create a goal and todos before multi-step work, keep one item in_progress while working, and mark each done right after verifying it.",
-            json!({"goal":string,"todos":{"type":"array","items":{"type":"object","properties":{"title":string,"status":{"enum":["pending","in_progress","done","skipped"]}},"required":["title"]}}}),vec![]),
+        ("todo","Manage your session goal and todo checklist (shown live to the user). Use todos to replace the whole list, or ops to edit individual items (add, update, remove, move, clear) by stable id or 1-based index. Set goal=\"\" to clear the goal.",
+            json!({"goal":string,"todos":{"type":"array","items":{"type":"object","properties":{"id":integer,"title":string,"status":{"enum":["pending","in_progress","done","skipped"]}},"required":["title"]}},"ops":{"type":"array","items":{"type":"object","properties":{"op":{"enum":["add","update","remove","move","clear"]},"id":integer,"index":integer,"to":integer,"title":string,"status":{"enum":["pending","in_progress","done","skipped"]}},"required":["op"]}}}),vec![]),
         ("subagent","Delegate focused work in an isolated context with strict budgets and auto role inference (research|review|verify|coder). Pass tasks ([{role,task}], 1-4 read-only) to run in parallel.",
             json!({"role":{"enum":["research","review","verify","coder"]},"task":string,"tasks":{"type":"array","items":{"type":"object","properties":{"role":string,"task":string},"required":["task"]}},"max_rounds":integer}),vec![]),
         ("checkpoint","List edit checkpoints or view a checkpoint diff by ID.",
@@ -366,41 +493,226 @@ impl Dispatcher<'_> {
     }
 
     fn update_todo(&mut self, args: &Value) -> Result<Value> {
-        let mut goal = self.store.goal(self.session)?;
-        if let Some(raw_goal) = args.get("goal").and_then(Value::as_str) {
-            let trimmed = preview(raw_goal.trim(), 240);
-            self.store.set_goal(self.session, trimmed)?;
-            goal = trimmed.to_owned();
+        ensure!(args.is_object(), "todo arguments must be an object");
+        let has_goal = args.get("goal").is_some_and(|v| !v.is_null());
+        let has_todos = args.get("todos").is_some_and(|v| !v.is_null());
+        let has_ops = args.get("ops").is_some_and(|v| !v.is_null());
+        ensure!(
+            !(has_todos && has_ops),
+            "pass either todos (full replace) or ops (targeted edits), not both"
+        );
+
+        let mut next_goal = self.store.goal(self.session)?;
+        if has_goal {
+            let raw_goal = args["goal"].as_str().context("goal must be a string")?;
+            next_goal = preview(raw_goal.trim(), 240).to_owned();
         }
-        let mut tasks = self.store.tasks(self.session)?;
-        if let Some(items) = args.get("todos").and_then(Value::as_array) {
-            ensure!(items.len() <= 50, "todo list limit is 50 items");
-            let mut next = Vec::with_capacity(items.len());
+
+        let (existing_tasks, mut next_id) = normalize_todos(self.store.tasks(self.session)?);
+        let mut next_tasks = existing_tasks.clone();
+
+        if has_todos {
+            let items = args["todos"].as_array().context("todos must be an array")?;
+            ensure!(
+                items.len() <= MAX_TODOS,
+                "todo list limit is {MAX_TODOS} items"
+            );
+            let mut used_ids = HashSet::new();
+            let mut reusable: Vec<(u64, String)> = existing_tasks
+                .iter()
+                .filter_map(|t| Some((t["id"].as_u64()?, t["title"].as_str()?.to_owned())))
+                .collect();
             for item in items {
-                let title = preview(field(item, "title")?.trim(), 200);
-                ensure!(!title.is_empty(), "todo title must not be empty");
-                let status = match item["status"].as_str().unwrap_or("pending") {
-                    "pending" | "in_progress" | "done" | "skipped" => {
-                        item["status"].as_str().unwrap_or("pending")
-                    }
-                    _ => bail!("todo status must be pending, in_progress, done, or skipped"),
+                if let Some(id) = item["id"].as_u64().filter(|&id| id > 0) {
+                    next_id = next_id.max(id.saturating_add(1));
+                }
+            }
+            let mut replaced = Vec::with_capacity(items.len());
+            for item in items {
+                ensure!(item.is_object(), "each todo item must be an object");
+                let title = parse_todo_title(&item["title"])?;
+                let status = if item.get("status").is_some_and(|v| !v.is_null()) {
+                    parse_todo_status(&item["status"])?
+                } else {
+                    "pending"
                 };
-                next.push(json!({
+                let explicit_id = match item.get("id") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(
+                        v.as_u64()
+                            .filter(|&id| id > 0)
+                            .context("todo id must be a positive integer")?,
+                    ),
+                };
+                let id = if let Some(id) = explicit_id {
+                    ensure!(used_ids.insert(id), "duplicate todo id {id}");
+                    reusable.retain(|(rid, _)| *rid != id);
+                    id
+                } else if let Some(pos) = reusable
+                    .iter()
+                    .position(|(rid, rtitle)| rtitle == &title && !used_ids.contains(rid))
+                {
+                    let (rid, _) = reusable.remove(pos);
+                    used_ids.insert(rid);
+                    rid
+                } else {
+                    while used_ids.contains(&next_id) {
+                        next_id = next_id.saturating_add(1);
+                    }
+                    let assigned = next_id;
+                    next_id = next_id.saturating_add(1);
+                    used_ids.insert(assigned);
+                    assigned
+                };
+                replaced.push(json!({
+                    "id": id,
                     "title": title,
                     "status": status,
                     "done": status == "done",
                 }));
             }
-            self.store.set_tasks(self.session, &next)?;
-            tasks = next;
+            next_tasks = replaced;
+        } else if has_ops {
+            let ops = args["ops"].as_array().context("ops must be an array")?;
+            ensure!(
+                !ops.is_empty() && ops.len() <= MAX_TODOS,
+                "ops must contain 1–{MAX_TODOS} entries"
+            );
+            for op in ops {
+                ensure!(op.is_object(), "each todo op must be an object");
+                let kind = field(op, "op")?;
+                match kind {
+                    "add" => {
+                        ensure!(
+                            next_tasks.len() < MAX_TODOS,
+                            "todo list limit is {MAX_TODOS} items"
+                        );
+                        let title = parse_todo_title(&op["title"])?;
+                        let status = if op.get("status").is_some_and(|v| !v.is_null()) {
+                            parse_todo_status(&op["status"])?
+                        } else {
+                            "pending"
+                        };
+                        let insert_at = if op.get("index").is_some_and(|v| !v.is_null()) {
+                            let idx = op["index"]
+                                .as_u64()
+                                .filter(|&n| n > 0)
+                                .context("todo index must be a positive integer (1-based)")?;
+                            let zero =
+                                usize::try_from(idx - 1).context("todo index out of range")?;
+                            ensure!(
+                                zero <= next_tasks.len(),
+                                "todo insert index {idx} out of range (1..={})",
+                                next_tasks.len() + 1
+                            );
+                            zero
+                        } else {
+                            next_tasks.len()
+                        };
+                        while next_tasks.iter().any(|t| t["id"].as_u64() == Some(next_id)) {
+                            next_id = next_id.saturating_add(1);
+                        }
+                        let id = next_id;
+                        next_id = next_id.saturating_add(1);
+                        next_tasks.insert(
+                            insert_at,
+                            json!({
+                                "id": id,
+                                "title": title,
+                                "status": status,
+                                "done": status == "done",
+                            }),
+                        );
+                    }
+                    "update" => {
+                        let idx = locate_todo(&next_tasks, op)?;
+                        let has_title = op.get("title").is_some_and(|v| !v.is_null());
+                        let has_status = op.get("status").is_some_and(|v| !v.is_null());
+                        ensure!(
+                            has_title || has_status,
+                            "todo update requires title and/or status"
+                        );
+                        if has_title {
+                            let title = parse_todo_title(&op["title"])?;
+                            next_tasks[idx]["title"] = json!(title);
+                        }
+                        if has_status {
+                            let status = parse_todo_status(&op["status"])?;
+                            next_tasks[idx]["status"] = json!(status);
+                            next_tasks[idx]["done"] = json!(status == "done");
+                        }
+                    }
+                    "remove" => {
+                        let idx = locate_todo(&next_tasks, op)?;
+                        next_tasks.remove(idx);
+                    }
+                    "move" => {
+                        let from = locate_todo(&next_tasks, op)?;
+                        let to_raw = op["to"]
+                            .as_u64()
+                            .filter(|&n| n > 0)
+                            .context("todo move requires positive 1-based 'to' index")?;
+                        let to =
+                            usize::try_from(to_raw - 1).context("todo 'to' index out of range")?;
+                        ensure!(
+                            to < next_tasks.len(),
+                            "todo 'to' index {to_raw} out of range (1..={})",
+                            next_tasks.len()
+                        );
+                        if from != to {
+                            let item = next_tasks.remove(from);
+                            next_tasks.insert(to, item);
+                        }
+                    }
+                    "clear" => {
+                        next_tasks.clear();
+                    }
+                    _ => bail!(
+                        "unknown todo op {kind:?} (expected add, update, remove, move, or clear)"
+                    ),
+                }
+            }
         }
-        let done = tasks.iter().filter(|t| t["done"] == true).count();
-        Ok(json!({
-            "goal": goal,
+
+        if has_goal || has_todos || has_ops {
+            self.store.set_plan(self.session, &next_goal, &next_tasks)?;
+        }
+
+        let done = next_tasks
+            .iter()
+            .filter(|t| normalize_todo_status(t) == "done")
+            .count();
+        let skipped = next_tasks
+            .iter()
+            .filter(|t| normalize_todo_status(t) == "skipped")
+            .count();
+        let in_progress = next_tasks
+            .iter()
+            .filter(|t| normalize_todo_status(t) == "in_progress")
+            .count();
+        let view: Vec<Value> = next_tasks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let mut item = t.clone();
+                item["index"] = json!(i + 1);
+                item
+            })
+            .collect();
+        let mut response = json!({
+            "goal": next_goal,
             "done": done,
-            "total": tasks.len(),
-            "todos": tasks,
-        }))
+            "skipped": skipped,
+            "in_progress": in_progress,
+            "total": next_tasks.len(),
+            "todos": view,
+        });
+        if in_progress > 1 {
+            response["warnings"] = json!([
+                "multiple todo items are in_progress; keep one active at a time when working sequentially"
+            ]);
+        }
+        Ok(response)
     }
 
     fn manage_task(&mut self, args: &Value) -> Result<Value> {
@@ -449,6 +761,9 @@ impl Dispatcher<'_> {
             );
             let program = field(args, "program")?;
             process::validate_program(program, &self.permissions.denied_programs)?;
+            if let Some(hint) = process::native_tool_redirect(program) {
+                bail!("blocked {program}: {hint}");
+            }
             let timeout_ms = number(args, "timeout_ms", 300_000, 3_600_000) as u64;
             let allowed = self.mode == Mode::Yolo
                 || (self.mode == Mode::Auto
@@ -483,9 +798,10 @@ impl Dispatcher<'_> {
         let capture = if let Some(stages) = args.get("stages").and_then(Value::as_array) {
             ensure!(!stages.is_empty(), "pipeline requires at least one stage");
             let mut all_allowed = self.mode == Mode::Auto || self.mode == Mode::Yolo;
-            for stage in stages {
+            for (idx, stage) in stages.iter().enumerate() {
                 let program = field(stage, "program")?;
                 process::validate_program(program, &self.permissions.denied_programs)?;
+                reject_pipeline_native_command(program, stage, idx, stages.len())?;
                 all_allowed = all_allowed
                     && (self.mode == Mode::Yolo
                         || self
@@ -503,6 +819,9 @@ impl Dispatcher<'_> {
         } else {
             let program = field(args, "program")?;
             process::validate_program(program, &self.permissions.denied_programs)?;
+            if let Some(hint) = process::native_tool_redirect(program) {
+                bail!("blocked {program}: {hint}");
+            }
             let allowed = self.mode == Mode::Yolo
                 || (self.mode == Mode::Auto
                     && self
@@ -781,4 +1100,216 @@ pub fn diff(changes: &[Change]) -> String {
         }
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_dispatcher(f: impl FnOnce(&mut Dispatcher<'_>)) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let ws = Workspace::open(dir.path(), vec![]).unwrap();
+        let mut store = Store::open(data.path()).unwrap();
+        let session = store.create(ws.root(), "mock", "todo-test").unwrap();
+        let mut lsp = crate::lsp::Manager::default();
+        let language_servers = BTreeMap::new();
+        let mcp_servers = BTreeMap::new();
+        let mut mcp = crate::mcp::Manager::default();
+        let mut jobs = process::BackgroundJobs::default();
+        let permissions = Permissions::default();
+        let process_policy = ProcessPolicy::default();
+        let hooks = Hooks::default();
+        let cancel = Cancel::default();
+        let mut approve = |_p: &str| true;
+        let mut ask = |_p: &str| Ok(None);
+        let mut dispatcher = Dispatcher {
+            workspace: &ws,
+            store: &mut store,
+            session: &session,
+            turn: "t1",
+            mode: Mode::Yolo,
+            permissions: &permissions,
+            process_policy: &process_policy,
+            hooks: &hooks,
+            compression: true,
+            secrets: &[],
+            cancel: &cancel,
+            lsp: &mut lsp,
+            language_servers: &language_servers,
+            mcp_servers: &mcp_servers,
+            mcp: &mut mcp,
+            jobs: &mut jobs,
+            job_notify: None,
+            web_search: None,
+            approve: &mut approve,
+            ask: &mut ask,
+        };
+        f(&mut dispatcher);
+    }
+
+    #[test]
+    fn todo_ops_edit_add_move_remove_clear_and_stay_atomic() {
+        with_dispatcher(|d| {
+            let initial = d
+                .update_todo(&json!({
+                    "goal": "Ship feature",
+                    "todos": [
+                        {"title": "Read code", "status": "done"},
+                        {"title": "Write patch", "status": "in_progress"},
+                        {"title": "Run tests", "status": "pending"}
+                    ]
+                }))
+                .unwrap();
+            assert_eq!(initial["total"], 3);
+            assert_eq!(initial["done"], 1);
+            assert_eq!(initial["in_progress"], 1);
+            let id_write = initial["todos"][1]["id"].as_u64().unwrap();
+            let id_tests = initial["todos"][2]["id"].as_u64().unwrap();
+
+            // Invalid op must NOT mutate goal or tasks.
+            let err = d.update_todo(&json!({
+                "goal": "Should not save",
+                "ops": [
+                    {"op": "update", "id": id_write, "title": "Renamed"},
+                    {"op": "update", "id": 999, "status": "done"}
+                ]
+            }));
+            assert!(err.is_err());
+            assert_eq!(d.store.goal(d.session).unwrap(), "Ship feature");
+            assert_eq!(d.store.tasks(d.session).unwrap()[1]["title"], "Write patch");
+
+            // Reject mixing todos and ops.
+            assert!(
+                d.update_todo(&json!({
+                    "todos": [{"title": "x"}],
+                    "ops": [{"op": "clear"}]
+                }))
+                .is_err()
+            );
+
+            // Reject wrong types instead of silently ignoring them.
+            assert!(d.update_todo(&json!({"goal": 123})).is_err());
+            assert!(d.update_todo(&json!({"todos": "not-an-array"})).is_err());
+            assert!(d.update_todo(&json!({"ops": {}})).is_err());
+
+            // Targeted edits: rename by id, insert by index, move by id, remove by index.
+            let edited = d
+                .update_todo(&json!({
+                    "ops": [
+                        {"op": "update", "id": id_write, "title": "Write clean patch", "status": "done"},
+                        {"op": "add", "index": 2, "title": "Review diff", "status": "in_progress"},
+                        {"op": "move", "id": id_tests, "to": 1},
+                        {"op": "remove", "index": 2}
+                    ]
+                }))
+                .unwrap();
+            let todos = edited["todos"].as_array().unwrap();
+            assert_eq!(todos.len(), 3);
+            assert_eq!(todos[0]["id"], id_tests);
+            assert_eq!(todos[0]["index"], 1);
+            assert_eq!(todos[1]["title"], "Review diff");
+            assert_eq!(todos[1]["status"], "in_progress");
+            assert_eq!(todos[2]["id"], id_write);
+            assert_eq!(todos[2]["title"], "Write clean patch");
+            assert_eq!(todos[2]["done"], true);
+
+            // Preserves matching id on full replace.
+            let replaced = d
+                .update_todo(&json!({
+                    "todos": [
+                        {"title": "Write clean patch", "status": "done"},
+                        {"title": "Final check", "status": "pending"}
+                    ]
+                }))
+                .unwrap();
+            assert_eq!(replaced["todos"][0]["id"], id_write);
+
+            // Warning emitted when multiple items are in_progress.
+            let multi = d
+                .update_todo(&json!({
+                    "ops": [
+                        {"op": "update", "index": 1, "status": "in_progress"},
+                        {"op": "update", "index": 2, "status": "in_progress"}
+                    ]
+                }))
+                .unwrap();
+            assert!(multi["warnings"].is_array());
+            assert_eq!(multi["in_progress"], 2);
+
+            // Clear list and goal.
+            let cleared = d
+                .update_todo(&json!({"goal": "", "ops": [{"op": "clear"}]}))
+                .unwrap();
+            assert_eq!(cleared["total"], 0);
+            assert_eq!(cleared["goal"], "");
+        });
+    }
+
+    #[test]
+    fn normalize_todos_repairs_legacy_and_duplicate_ids() {
+        let (items, next_id) = normalize_todos(vec![
+            json!({"title": "legacy done", "done": true}),
+            json!({"id": 5, "title": "explicit", "status": "in_progress"}),
+            json!({"id": 5, "title": "dup id", "status": "pending"}),
+            json!({"title": "   "}),
+            json!("bad-row"),
+        ]);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["status"], "done");
+        assert_eq!(items[0]["done"], true);
+        assert_eq!(items[1]["id"], 5);
+        assert_ne!(items[2]["id"], 5);
+        assert!(next_id > items[2]["id"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn execute_blocks_sed_grep_and_stage_zero_file_commands() {
+        with_dispatcher(|d| {
+            let err = d
+                .run_process(&json!({"program": "sed", "args": ["-n", "1,10p", "a.toml"]}))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("blocked sed") && err.contains("read tool"));
+
+            let err = d
+                .run_process(&json!({"program": "grep", "args": ["-n", "foo", "a.toml"]}))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("blocked grep") && err.contains("search tool"));
+
+            let err = d
+                .run_process(&json!({"program": "cat", "args": ["a.toml"], "background": true}))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("blocked cat") && err.contains("read tool"));
+
+            // Single-stage pipeline bypass is blocked.
+            let err = d
+                .run_process(&json!({"stages": [{"program": "sed", "args": ["-n", "1,5p", "a"]}]}))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("blocked sed"));
+
+            // Stage 0 file command in multi-stage pipeline is blocked.
+            let err = d
+                .run_process(&json!({"stages": [
+                    {"program": "cat", "args": ["a.toml"]},
+                    {"program": "grep", "args": ["foo"]}
+                ]}))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("blocked cat"));
+
+            // In-place sed in later pipeline stage is blocked.
+            let err = d
+                .run_process(&json!({"stages": [
+                    {"program": "git", "args": ["status"]},
+                    {"program": "sed", "args": ["-i", "s/a/b/", "a.toml"]}
+                ]}))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("blocked sed"));
+        });
+    }
 }

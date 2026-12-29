@@ -51,13 +51,8 @@ pub fn executable(program: &str) -> Result<PathBuf> {
         .find(|p| p.is_file())
         .with_context(|| {
             #[cfg(windows)]
-            if matches!(
-                program.to_ascii_lowercase().as_str(),
-                "ls" | "cat" | "grep" | "find" | "head" | "tail" | "pwd" | "wc"
-            ) {
-                return format!(
-                    "executable {program} is not on PATH (on Windows, use the built-in explore, search, or read tools instead)"
-                );
+            if let Some(hint) = native_tool_redirect(program) {
+                return format!("executable {program} is not on PATH (on Windows, {hint})");
             }
             format!("executable {program} is not on PATH")
         })
@@ -902,6 +897,31 @@ pub fn summarize(text: &str, compress: bool, budget: usize) -> Value {
     json!({"text":shown,"diagnostics":diagnostics,"omitted_lines":omitted,"omitted_diagnostic_lines":important_omitted})
 }
 
+pub fn native_tool_redirect(program: &str) -> Option<&'static str> {
+    let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let lower = base.to_ascii_lowercase();
+    let name = lower.strip_suffix(".exe").unwrap_or(&lower);
+    match name {
+        "sed" | "gsed" => Some(
+            "use the native read tool (with start and limit) to inspect line ranges, or edit/refactor to modify files, instead of executing sed",
+        ),
+        "grep" | "egrep" | "fgrep" | "rg" | "ripgrep" => Some(
+            "use the native search tool (with query, glob, regex=true, case_sensitive, limit, offset) instead of executing grep/rg",
+        ),
+        "awk" | "gawk" => {
+            Some("use the native search, read, or edit tools instead of executing awk")
+        }
+        "cat" | "head" | "tail" | "nl" | "less" | "more" => Some(
+            "use the native read tool (with path, start, limit) instead of executing cat/head/tail",
+        ),
+        "find" | "fd" | "ls" | "dir" => Some(
+            "use the native explore tool (with query, glob, limit) instead of executing find/ls",
+        ),
+        "pwd" | "wc" => Some("use the native explore, search, or read tools instead"),
+        _ => None,
+    }
+}
+
 pub fn validate_program(program: &str, denied: &[String]) -> Result<()> {
     let lower = program.to_ascii_lowercase();
     let name = lower.strip_suffix(".exe").unwrap_or(&lower);
@@ -1029,5 +1049,31 @@ mod tests {
         assert_eq!(done.exit_code, Some(0));
         assert!(done.label.contains("git"));
         assert!(done.stdout.to_ascii_lowercase().contains("git version"));
+    }
+
+    #[test]
+    fn redirects_native_file_commands() {
+        for cmd in [
+            "sed", "gsed", "sed.exe", "grep", "egrep", "fgrep", "rg", "awk", "gawk", "cat", "head",
+            "tail", "find", "ls", "dir",
+        ] {
+            assert!(
+                native_tool_redirect(cmd).is_some(),
+                "expected redirect for {cmd}"
+            );
+        }
+        assert!(native_tool_redirect("sed").unwrap().contains("read tool"));
+        assert!(
+            native_tool_redirect("grep")
+                .unwrap()
+                .contains("search tool")
+        );
+        assert!(native_tool_redirect("ls").unwrap().contains("explore tool"));
+        for cmd in ["git", "cargo", "rustc", "python3", "npm", "pytest"] {
+            assert!(
+                native_tool_redirect(cmd).is_none(),
+                "unexpected redirect for {cmd}"
+            );
+        }
     }
 }

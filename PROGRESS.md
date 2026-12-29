@@ -634,3 +634,55 @@ New test verified: `tui::tests::side_tab_toggles_by_click_and_shows_folder_model
 | `cargo test --locked` | Pass (102 unit tests, 3 `mock_agent` integration tests; `benchmarks` and `language_server` ignored by default, `terminal` has 0 Windows tests) |
 
 New tests verified: `agent::tests::skips_stale_completed_todos_in_system_context`, `agent::tests::assemble_marks_earlier_user_requests_and_keeps_latest_active`, and `agent::tests::attach_digest_fences_earlier_reference_before_active_request`.
+
+## 2026-12-29 — Editable & Stabilized Todo List + Native File Command Guard
+
+### Changes
+
+- `src/store.rs`: added atomic `Store::set_plan(session, goal, tasks)` updating `goal`, `tasks`, and `updated` in one SQLite `UPDATE`.
+- `src/tools.rs`:
+  - Added `normalize_todo_status` and `normalize_todos` (assigns stable monotonic `id`s, repairs legacy `done`-only rows, deduplicates duplicate `id`s, drops corrupt/empty entries).
+  - Upgraded the `todo` tool schema and `update_todo` with targeted `ops` (`add`, `update`, `remove`, `move`, `clear` by stable `id` or 1-based `index`), preserved matching `id`s on full `todos` replace, rejected mixed `todos`+`ops` and wrong JSON types (instead of silently ignoring them), validated everything before persisting atomically via `set_plan`, returned `index`/`skipped`/`in_progress`, and warned when multiple items are `in_progress`.
+  - Enforced `process::native_tool_redirect` in `run_process` (standalone, `background=true`, single-stage pipelines, stage 0 of multi-stage pipelines, and in-place `sed -i`/`--in-place` in later stages) and updated the `execute` tool description.
+- `src/process.rs`: added `native_tool_redirect` covering `sed`/`gsed`, `grep`/`egrep`/`fgrep`/`rg`/`ripgrep`, `awk`/`gawk`, `cat`/`head`/`tail`/`nl`/`less`/`more`, `find`/`fd`/`ls`/`dir`, `pwd`, and `wc`, and reused it for the Windows missing-executable hint.
+- `src/agent.rs`: updated `SYSTEM` to explicitly discourage `head`/`tail`/`sed`/`awk`/`rg` and mention `todo` `ops`; switched `run_goal` to atomic `set_plan`; normalized `/todo` & `/tasks` with `edit <n> <title>`, `skip <n>`, `move <from> <to>`, and friendly `parse_todo_index` errors; exposed `(id=N)` in `attach_todo_state`; delegated `todo_status` to `tools::normalize_todo_status`.
+- `src/tui.rs`: delegated `task_status` to `tools::normalize_todo_status`, showed skipped counts in the todo header, turned the border green once all items are `done` or `skipped`, and rendered `"All todos done"` on narrow terminals when all items are finished with no goal.
+
+### Verification Gates (Windows x86-64 MSVC)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Pass |
+| `cargo clippy --locked --all-targets -- -D warnings` | Pass |
+| `cargo test --locked` | Pass (106 unit tests, 3 `mock_agent` integration tests; `benchmarks` and `language_server` ignored by default, `terminal` has 0 Windows tests) |
+
+New tests verified: `process::tests::redirects_native_file_commands`, `tools::tests::todo_ops_edit_add_move_remove_clear_and_stay_atomic`, `tools::tests::normalize_todos_repairs_legacy_and_duplicate_ids`, and `tools::tests::execute_blocks_sed_grep_and_stage_zero_file_commands`.
+
+### Not Run
+
+- Unix PTY smoke test (`tests/terminal.rs`), `tests/language_server.rs`, release-mode benchmarks, and Linux/musl runtime checks were not run.
+
+## 2026-12-29 — Live Thinking Preview & Minimal Todo Panel Redesign
+
+### Changes
+
+- `src/provider.rs`: added `Notice::Reasoning(&str)` and streamed reasoning deltas separately from `message.content` across all three provider protocols — OpenAI-compatible (`delta.reasoning_content` / `delta.reasoning`), OpenAI Responses (`response.reasoning_summary_text.delta` / `response.reasoning_text.delta`), and Anthropic (`content_block_delta` with `delta.type == "thinking_delta"`).
+- `src/agent.rs`: added `Event::Reasoning(String)`, extracted `drain_redacted` so reasoning streams reuse partial-secret redaction, added `latest_thought_snippet`, and throttled live reasoning updates (~60 ms, bounded tail buffer, never persisted to chat history) in `StreamDisplay::push_reasoning`.
+- `src/tui.rs`:
+  - Replaced `"Waiting for model"` with `"Thinking"`, added `thinking_preview: Option<String>` rendered as `Thinking · <live thought>` (italic muted text, cleared automatically on `Event::Delta`, `Event::Reset`, `Event::Error`, `Event::Done`, and `Event::Question`).
+  - Redesigned `draw_todo_box` into a minimal borderless panel: single hairline top rule (green when all items resolved), compact header with status dot + goal (or `Plan`) and right-aligned slim progress bar (`━`/`─`) + `done/total` (+ `skip` / `+hidden` only when applicable), clean single-glyph task rows (`✓`, `●`, `○`, `−`, ASCII `x`/`>`/`o`/`-`) with muted strikethrough on completed items, and a 2-row narrow layout (`<52` cols) rendered whenever `todo_height >= 2`.
+  - Updated `Session (Ctrl+T)` side pane task rows to use the same clean single-glyph icons.
+
+### Verification Gates (Windows x86-64 MSVC)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Pass |
+| `cargo clippy --locked --all-targets -- -D warnings` | Pass |
+| `cargo test --locked` | Pass (108 unit tests, 3 `mock_agent` integration tests; `benchmarks` and `language_server` ignored by default, `terminal` has 0 Windows tests) |
+
+New/updated tests verified: `provider::tests::streams_reasoning_separately_from_answer_content`, `tui::tests::activity_shows_live_reasoning_preview_and_clears_on_delta`, `tui::tests::activity_uses_a_flat_line_and_replaces_progress_without_a_chat_message`, and `tui::tests::goal_and_todo_box_renders_progress_and_statuses`.
+
+### Not Run
+
+- Unix PTY smoke test (`tests/terminal.rs`), `tests/language_server.rs`, release-mode benchmarks, and live external reasoning-model streaming were not run (mock SSE streams used in unit tests).

@@ -38,6 +38,7 @@ type Result<T> = std::result::Result<T, Failure>;
 
 pub enum Notice<'a> {
     Requesting,
+    Reasoning(&'a str),
     Delta(&'a str),
     Reset,
     Retry { attempt: u32, delay: Duration },
@@ -1072,7 +1073,7 @@ fn parse_stream(
         {
             return Err(broken_stream());
         }
-        let text = match kind {
+        let (text, reasoning) = match kind {
             ProviderKind::OpenaiCompatible => {
                 if doc["usage"].is_object() {
                     usage_total = usage(&doc["usage"]);
@@ -1100,17 +1101,28 @@ fn parse_stream(
                     call.arguments
                         .push_str(string(&item["function"]["arguments"]));
                 }
-                string(&delta["content"])
+                let thought = {
+                    let rc = string(&delta["reasoning_content"]);
+                    if !rc.is_empty() {
+                        rc
+                    } else {
+                        string(&delta["reasoning"])
+                    }
+                };
+                (string(&delta["content"]), thought)
             }
             ProviderKind::OpenaiResponses => match doc["type"].as_str() {
                 Some("response.completed") => return parse_complete(kind, &doc["response"]),
-                Some("response.output_text.delta") => string(&doc["delta"]),
-                _ => "",
+                Some("response.output_text.delta") => (string(&doc["delta"]), ""),
+                Some("response.reasoning_summary_text.delta" | "response.reasoning_text.delta") => {
+                    ("", string(&doc["delta"]))
+                }
+                _ => ("", ""),
             },
             ProviderKind::Anthropic => match doc["type"].as_str() {
                 Some("message_start") => {
                     usage_total = usage(&doc["message"]["usage"]);
-                    ""
+                    ("", "")
                 }
                 Some("content_block_start") if doc["content_block"]["type"] == "tool_use" => {
                     let index = doc["index"].as_u64().ok_or_else(broken_stream)?;
@@ -1128,7 +1140,7 @@ fn parse_stream(
                     {
                         return Err(broken_stream());
                     }
-                    ""
+                    ("", "")
                 }
                 Some("content_block_delta") if doc["delta"]["type"] == "input_json_delta" => {
                     let index = doc["index"].as_u64().ok_or_else(broken_stream)?;
@@ -1137,9 +1149,12 @@ fn parse_stream(
                         .ok_or_else(broken_stream)?
                         .arguments
                         .push_str(string(&doc["delta"]["partial_json"]));
-                    ""
+                    ("", "")
                 }
-                Some("content_block_delta") => string(&doc["delta"]["text"]),
+                Some("content_block_delta") if doc["delta"]["type"] == "thinking_delta" => {
+                    ("", string(&doc["delta"]["thinking"]))
+                }
+                Some("content_block_delta") => (string(&doc["delta"]["text"]), ""),
                 Some("message_delta") => {
                     let delta_usage = usage(&doc["usage"]);
                     if delta_usage.input > 0 {
@@ -1150,7 +1165,7 @@ fn parse_stream(
                     }
                     finished = true;
                     tools_finished = doc["delta"]["stop_reason"] == "tool_use";
-                    ""
+                    ("", "")
                 }
                 Some("message_stop") => {
                     if !finished || (!calls.is_empty() && !tools_finished) {
@@ -1167,9 +1182,12 @@ fn parse_stream(
                         .collect();
                     return complete(message, usage_total);
                 }
-                _ => "",
+                _ => ("", ""),
             },
         };
+        if !reasoning.is_empty() {
+            emit(Notice::Reasoning(reasoning));
+        }
         if !text.is_empty() {
             message.content.push_str(text);
             emit(Notice::Delta(text));
@@ -1391,6 +1409,74 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn streams_reasoning_separately_from_answer_content() {
+        // OpenAI-compatible reasoning_content
+        let chat = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Check config \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"file\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut thought = String::new();
+        let (msg, _) = parse_stream(
+            chat.as_bytes(),
+            ProviderKind::OpenaiCompatible,
+            &Cancel::default(),
+            &mut |n| {
+                if let Notice::Reasoning(r) = n {
+                    thought.push_str(r);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(thought, "Check config file");
+        assert_eq!(msg.content, "Done");
+
+        // OpenAI Responses reasoning summary
+        let resp = concat!(
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Inspecting tests\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"text\":\"OK\"}]}]}}\n\n"
+        );
+        let mut thought = String::new();
+        let (msg, _) = parse_stream(
+            resp.as_bytes(),
+            ProviderKind::OpenaiResponses,
+            &Cancel::default(),
+            &mut |n| {
+                if let Notice::Reasoning(r) = n {
+                    thought.push_str(r);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(thought, "Inspecting tests");
+        assert_eq!(msg.content, "OK");
+
+        // Anthropic thinking_delta
+        let anth = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Tracing error path\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Fixed\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let mut thought = String::new();
+        let (msg, _) = parse_stream(
+            anth.as_bytes(),
+            ProviderKind::Anthropic,
+            &Cancel::default(),
+            &mut |n| {
+                if let Notice::Reasoning(r) = n {
+                    thought.push_str(r);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(thought, "Tracing error path");
+        assert_eq!(msg.content, "Fixed");
     }
 
     #[test]
