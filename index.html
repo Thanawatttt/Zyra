@@ -4,25 +4,20 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Zyra — Native Terminal Coding Agent</title>
+  <link rel="icon" type="image/svg+xml" href="logo.svg">
   <meta name="description" content="A native Rust terminal coding agent with Hashline revision-checked edits, first-time setup, @ file & image attachments, background task notifications, MCP, and multi-provider web search.">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+  <div class="bg-aurora" aria-hidden="true"></div>
   <div class="bg-grid" aria-hidden="true"></div>
-  <div class="bg-orbs" aria-hidden="true">
-    <div class="orb orb-1"></div>
-    <div class="orb orb-2"></div>
-    <div class="orb orb-3"></div>
-  </div>
+  <canvas id="bg-canvas" aria-hidden="true"></canvas>
+  <div class="bg-grain" aria-hidden="true"></div>
 
-  <header class="nav">
-    <div class="container nav-inner">
+  <div class="nav-wrap">
+    <header class="nav">
       <a class="brand" href="index.html">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none">
-            <path class="z-stroke" d="M5 6h14L5 18h14" stroke="#67e8f9" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-        </span>
+        <img class="brand-logo-img" src="logo.svg" alt="Zyra logo">
         <span>Zyra</span>
       </a>
       <nav class="nav-links">
@@ -32,13 +27,21 @@
         <a class="keep-mobile" href="docs.html">Docs</a>
         <a class="nav-cta" href="https://github.com/Thanawatttt/Zyra" target="_blank" rel="noreferrer">GitHub ↗</a>
       </nav>
-    </div>
-  </header>
+    </header>
+  </div>
 
   <main>
     <section class="hero">
-      <canvas id="hero-canvas" aria-hidden="true"></canvas>
       <div class="container">
+        <div class="hero-emblem-wrap">
+          <div class="hero-emblem-halo" aria-hidden="true"></div>
+          <div class="hero-emblem" title="Click to replay pixel-Z animation">
+            <div class="hero-emblem-inner">
+              <canvas id="hero-pixel-z" aria-label="Animated pixel gradient Z logo"></canvas>
+            </div>
+          </div>
+        </div>
+        <br>
         <div class="badge-wrap">
           <div class="badge">
             <span class="badge-dot"></span>
