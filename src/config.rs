@@ -132,9 +132,23 @@ pub struct McpServer {
     pub timeout_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebSearchProvider {
+    #[default]
+    Brave,
+    Searxng,
+    Duckduckgo,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct WebSearch {
-    pub api_key_env: String,
+    #[serde(rename = "type", default)]
+    pub kind: WebSearchProvider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -478,7 +492,8 @@ impl Config {
             .chain(
                 self.web_search
                     .as_ref()
-                    .and_then(|search| env::var(&search.api_key_env).ok()),
+                    .and_then(|search| search.api_key_env.as_deref())
+                    .and_then(|name| env::var(name).ok()),
             )
             .filter(|value| !value.is_empty())
             .collect()

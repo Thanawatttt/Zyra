@@ -60,7 +60,17 @@ protected_paths = []
 # env_vars = ["MEMORY_FILE_PATH"]
 
 # [web_search]
+# # Brave Search (default)
+# type = "brave"
 # api_key_env = "BRAVE_SEARCH_API_KEY"
+#
+# # Self-hosted SearXNG (JSON format enabled; api_key_env is optional)
+# type = "searxng"
+# base_url = "http://127.0.0.1:8080"
+# # api_key_env = "SEARXNG_API_KEY"
+#
+# # DuckDuckGo HTML (no API key required)
+# type = "duckduckgo"
 
 [tui.paste]
 enabled = true

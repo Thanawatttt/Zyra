@@ -452,3 +452,57 @@ New tests verified: `tui::tests::first_setup_modal_pastes_fetches_selects_and_sa
 
 - Unix PTY smoke test (`tests/terminal.rs`), `tests/language_server.rs`, and release-mode benchmarks were not run.
 - Live external provider calls were not run (local mock HTTP server used for `/models` fetch tests).
+
+## 2026-12-29 — Multi-Provider Web Search (Brave, SearXNG, DuckDuckGo) & CI Matrix Update
+
+### Changes
+
+- `.github/workflows/ci.yml`: removed `macos-latest` from the CI matrix (remaining: `windows-latest`, `ubuntu-latest`).
+- `src/config.rs`, `config.example.toml`: added `WebSearchProvider` (`brave`, `searxng`, `duckduckgo`, defaulting to `brave`), optional `base_url`, and optional `api_key_env` (backward compatible with existing Brave configs).
+- `src/provider.rs`: shared `fetch_search_body` and `safe_search_result`, added `search_searxng` (JSON `/search?q=...&format=json`, optional Bearer token) and `search_duckduckgo` (HTML fetch, `uddg` redirect unwrapping, HTML entity decoding, and immediate error reporting if a bot challenge is returned instead of bypassing).
+
+### Verification Gates (Windows x86-64 MSVC)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Pass |
+| `cargo clippy --locked --all-targets -- -D warnings` | Pass |
+| `cargo test --locked` | Pass (88 unit tests, 3 `mock_agent` integration tests; `benchmarks` and `language_server` ignored by default, `terminal` has 0 Windows tests) |
+
+New tests verified: `provider::tests::searxng_search_fetches_json_and_filters_unsafe_urls` and `provider::tests::duckduckgo_search_parses_html_and_reports_challenge` (using local `127.0.0.1` mock HTTP servers).
+
+### Not Run
+
+- Live external SearXNG/DuckDuckGo/Brave searches, Unix PTY smoke test (`tests/terminal.rs`), `tests/language_server.rs`, and release-mode benchmarks were not run.
+
+## 2026-12-29 — Extended Release Benchmarks & Static Website (`docs/` / `gh-pages`)
+
+### Changes
+
+- `tests/benchmarks.rs`: added ignored release benchmark `extended_operations` covering Tree-sitter AST symbol indexing, unified patch application, Smart Paste 10k-line collapse/preview/expand, incremental repo indexing (cold vs warm reuse on 500 files), SQLite checkpoint edit/undo/redo cycle, Base64 image encoding throughput, native 2-stage pipeline, and parallel hit search.
+- `docs/`: added static GitHub Pages website and searchable docs hub (`index.html`, `docs.html`, `styles.css`, `app.js`, `.nojekyll`).
+
+### Release Benchmark Results (Windows x86-64 MSVC)
+
+Command: `cargo test --release --locked --test benchmarks -- --ignored --nocapture`
+
+Conditions: single invocation on local Windows temp directories, uncontrolled OS filesystem cache, `rustc 1.100.0`.
+
+| Benchmark | Result |
+| --- | --- |
+| First `--version` process | 15.66 ms |
+| Warm `--version` mean (20 launches) | 14.88 ms |
+| Workspace traversal (1,000 files) | 5.41 ms |
+| Native full-workspace search (miss) | 144.22 MiB/s |
+| Native hit search (limit 50 over 1,000 files) | 5.61 ms (674.53 MiB/s scanned cap) |
+| In-memory Hashline edit mean (3,000 iters) | 11.35 µs |
+| Unified patch apply mean (1,000 iters) | 10.20 µs |
+| Tree-sitter AST symbol index (128 fns) | 2.62 ms (2618.31 µs) |
+| Smart Paste 10k lines (collapse / 40L preview / expand) | 0.44 ms / 67.60 µs / 0.07 ms |
+| Incremental repo index (500 files, cold / warm reuse) | 93.18 ms / 29.55 ms |
+| Checkpoint journal cycle (edit / undo / redo) | 6.52 ms / 16.55 ms / 6.50 ms |
+| Base64 image encoding (1 MiB × 20) | 443.26 MiB/s |
+| SQLite restoration (300 messages) | 3.55 ms |
+| Compression (360,031 raw bytes → 111 bytes) | 2.84 ms |
+| Native 2-stage pipeline (`git \| git`) | 77.64 ms |
+| Structured process capture (`git --version`) | 80.64 ms |

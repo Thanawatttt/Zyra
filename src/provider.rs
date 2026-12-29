@@ -104,17 +104,100 @@ pub fn web_search(
     limit: usize,
     cancel: &Cancel,
 ) -> anyhow::Result<Value> {
+    use crate::config::WebSearchProvider;
     use anyhow::{Context, ensure};
+    let read_key = |required: bool| -> anyhow::Result<Option<String>> {
+        let Some(name) = config.api_key_env.as_deref().filter(|s| !s.is_empty()) else {
+            if required {
+                anyhow::bail!("set api_key_env in [web_search] for this provider");
+            }
+            return Ok(None);
+        };
+        ensure!(
+            crate::config::valid_env_name(name),
+            "invalid web search API key variable name"
+        );
+        let value = std::env::var(name)
+            .ok()
+            .filter(|key| !key.trim().is_empty());
+        if required && value.is_none() {
+            return Err(anyhow::anyhow!("set {name} to use web search"));
+        }
+        Ok(value)
+    };
+    let parse_base = |default_url: &str| -> anyhow::Result<Url> {
+        let raw = config
+            .base_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(default_url);
+        let url = Url::parse(raw.trim()).context("invalid web search base_url")?;
+        ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "web search base_url must be HTTP(S) without credentials, query or fragment"
+        );
+        Ok(url)
+    };
+    match config.kind {
+        WebSearchProvider::Brave => {
+            let key = read_key(true)?.unwrap_or_default();
+            let url = parse_base("https://api.search.brave.com/res/v1/web/search")?;
+            search_request(url, &key, query, limit, cancel)
+        }
+        WebSearchProvider::Searxng => {
+            let raw = config
+                .base_url
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .context("set base_url in [web_search] for searxng")?;
+            let mut url = parse_base(raw)?;
+            let mut path = url.path().trim_end_matches('/').to_owned();
+            if !path.ends_with("/search") {
+                path.push_str("/search");
+                url.set_path(&path);
+            }
+            let key = read_key(false)?;
+            search_searxng(url, key.as_deref(), query, limit, cancel)
+        }
+        WebSearchProvider::Duckduckgo => {
+            let url = parse_base("https://html.duckduckgo.com/html/")?;
+            search_duckduckgo(url, query, limit, cancel)
+        }
+    }
+}
+
+fn fetch_search_body(
+    runtime: &tokio::runtime::Runtime,
+    request: reqwest::RequestBuilder,
+    cancel: &Cancel,
+) -> anyhow::Result<Vec<u8>> {
+    use anyhow::{Context, ensure};
+    let response = wait(runtime, cancel, async { request.send().await })?
+        .map_err(|error| error.without_url())
+        .context("web search request failed")?;
     ensure!(
-        crate::config::valid_env_name(&config.api_key_env),
-        "invalid web search API key variable name"
+        response.status().is_success(),
+        "web search returned HTTP {}",
+        response.status().as_u16()
     );
-    let key = std::env::var(&config.api_key_env)
-        .ok()
-        .filter(|key| !key.trim().is_empty())
-        .with_context(|| format!("set {} to use web search", config.api_key_env))?;
-    let url = Url::parse("https://api.search.brave.com/res/v1/web/search")?;
-    search_request(url, &key, query, limit, cancel)
+    let body = Body {
+        response,
+        runtime,
+        cancel,
+        chunk: Box::new(std::io::empty()),
+    };
+    let mut raw = Vec::new();
+    const MAX_SEARCH_BYTES: u64 = 512 * 1024;
+    body.take(MAX_SEARCH_BYTES + 1).read_to_end(&mut raw)?;
+    ensure!(
+        raw.len() as u64 <= MAX_SEARCH_BYTES,
+        "web search response too large"
+    );
+    Ok(raw)
 }
 
 fn search_request(
@@ -124,7 +207,7 @@ fn search_request(
     limit: usize,
     cancel: &Cancel,
 ) -> anyhow::Result<Value> {
-    use anyhow::{Context, ensure};
+    use anyhow::Context;
     cancel.check()?;
     let client = Client::builder()
         .timeout(Duration::from_secs(15))
@@ -143,54 +226,216 @@ fn search_request(
         .get(url)
         .header(header::ACCEPT, "application/json")
         .header("X-Subscription-Token", token);
-    let response = wait(&runtime, cancel, async { request.send().await })?
-        .map_err(|error| error.without_url())
-        .context("web search request failed")?;
-    ensure!(
-        response.status().is_success(),
-        "web search returned HTTP {}",
-        response.status().as_u16()
-    );
-    let body = Body {
-        response,
-        runtime: &runtime,
-        cancel,
-        chunk: Box::new(std::io::empty()),
-    };
-    let mut raw = Vec::new();
-    const MAX_SEARCH_BYTES: u64 = 512 * 1024;
-    body.take(MAX_SEARCH_BYTES + 1).read_to_end(&mut raw)?;
-    ensure!(
-        raw.len() as u64 <= MAX_SEARCH_BYTES,
-        "web search response too large"
-    );
+    let raw = fetch_search_body(&runtime, request, cancel)?;
     let document = serde_json::from_slice(&raw).context("invalid web search response")?;
     Ok(json!({"query": query, "results": web_results(&document, limit)}))
 }
 
-fn web_results(document: &Value, limit: usize) -> Vec<Value> {
+fn search_searxng(
+    mut url: Url,
+    key: Option<&str>,
+    query: &str,
+    limit: usize,
+    cancel: &Cancel,
+) -> anyhow::Result<Value> {
+    use anyhow::Context;
+    cancel.check()?;
+    let client = Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    url.query_pairs_mut()
+        .append_pair("q", query)
+        .append_pair("format", "json");
+    let mut request = client.get(url).header(header::ACCEPT, "application/json");
+    if let Some(key) = key.filter(|k| !k.is_empty()) {
+        let mut token = header::HeaderValue::from_str(&format!("Bearer {key}"))
+            .context("invalid web search API key")?;
+        token.set_sensitive(true);
+        request = request.header(header::AUTHORIZATION, token);
+    }
+    let raw = fetch_search_body(&runtime, request, cancel)?;
+    let document: Value = serde_json::from_slice(&raw).context("invalid SearXNG JSON response")?;
+    let results = document["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let link = item["url"].as_str()?;
+            let title = item["title"].as_str()?;
+            let snippet = item["content"]
+                .as_str()
+                .or_else(|| item["snippet"].as_str())
+                .unwrap_or_default();
+            safe_search_result(title, link, snippet)
+        })
+        .take(limit)
+        .collect::<Vec<_>>();
+    Ok(json!({"query": query, "provider": "searxng", "results": results}))
+}
+
+fn search_duckduckgo(
+    mut url: Url,
+    query: &str,
+    limit: usize,
+    cancel: &Cancel,
+) -> anyhow::Result<Value> {
+    cancel.check()?;
+    let client = Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    url.query_pairs_mut().append_pair("q", query);
+    let request = client.get(url).header(header::ACCEPT, "text/html").header(
+        header::USER_AGENT,
+        format!("zyra/{}", env!("CARGO_PKG_VERSION")),
+    );
+    let raw = fetch_search_body(&runtime, request, cancel)?;
+    let html = String::from_utf8_lossy(&raw);
+    let lower = html.to_ascii_lowercase();
+    if lower.contains("anomaly-modal")
+        || lower.contains("g-recaptcha")
+        || lower.contains("h-captcha")
+        || lower.contains("bots use duckduckgo")
+        || lower.contains("verify you are human")
+    {
+        anyhow::bail!(
+            "DuckDuckGo returned a bot challenge; configure SearXNG or Brave in [web_search]"
+        );
+    }
+    Ok(json!({
+        "query": query,
+        "provider": "duckduckgo",
+        "results": parse_duckduckgo_html(&html, limit),
+    }))
+}
+
+fn parse_duckduckgo_html(html: &str, limit: usize) -> Vec<Value> {
+    let link_re = regex::Regex::new(
+        r#"(?is)<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#,
+    )
+    .expect("valid link regex");
+    let snippet_re = regex::Regex::new(
+        r#"(?is)<(?:a|div)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div)>"#,
+    )
+    .expect("valid snippet regex");
+    let tag_re = regex::Regex::new(r"(?is)<[^>]+>").expect("valid tag regex");
+    let matches: Vec<_> = link_re.captures_iter(html).collect();
+    let mut results = Vec::new();
+    for (idx, cap) in matches.iter().enumerate() {
+        let full = cap.get(0).unwrap();
+        let next_start = matches
+            .get(idx + 1)
+            .and_then(|c| c.get(0))
+            .map_or(html.len(), |m| m.start());
+        let region = &html[full.end()..next_start];
+        let raw_href = decode_html_entities(&cap[1]);
+        let target_url = unwrap_ddg_redirect(&raw_href);
+        let raw_title = tag_re.replace_all(&cap[2], "");
+        let title = decode_html_entities(&raw_title);
+        let snippet = snippet_re
+            .captures(region)
+            .map(|sc| {
+                let plain = tag_re.replace_all(&sc[1], "");
+                decode_html_entities(&plain)
+            })
+            .unwrap_or_default();
+        if let Some(entry) = safe_search_result(&title, &target_url, &snippet) {
+            results.push(entry);
+            if results.len() >= limit {
+                break;
+            }
+        }
+    }
+    results
+}
+
+fn unwrap_ddg_redirect(href: &str) -> String {
+    let full = if let Some(rest) = href.strip_prefix("//") {
+        format!("https://{rest}")
+    } else if href.starts_with('/') {
+        format!("https://duckduckgo.com{href}")
+    } else {
+        href.to_owned()
+    };
+    if let Ok(parsed) = Url::parse(&full)
+        && parsed.path() == "/l/"
+        && let Some((_, target)) = parsed.query_pairs().find(|(k, _)| k == "uddg")
+    {
+        return target.into_owned();
+    }
+    full
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';').filter(|i| *i <= 10) {
+            let entity = &after[..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" | "#39" => Some('\''),
+                "nbsp" => Some(' '),
+                s if s.starts_with("#x") || s.starts_with("#X") => u32::from_str_radix(&s[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32),
+                s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn safe_search_result(title: &str, link: &str, snippet: &str) -> Option<Value> {
     use crate::workspace::preview;
+    let url = Url::parse(link).ok()?;
+    let title = title.trim();
+    if title.is_empty()
+        || link.len() > 2048
+        || !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    Some(json!({
+        "title": preview(title, 250),
+        "url": url.as_str(),
+        "snippet": preview(snippet.trim(), 800),
+    }))
+}
+
+fn web_results(document: &Value, limit: usize) -> Vec<Value> {
     document["web"]["results"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|result| {
             let link = result["url"].as_str()?;
-            let url = Url::parse(link).ok()?;
-            let title = result["title"].as_str()?.trim();
-            if title.is_empty()
-                || link.len() > 2048
-                || !matches!(url.scheme(), "http" | "https")
-                || !url.username().is_empty()
-                || url.password().is_some()
-            {
-                return None;
-            }
-            Some(json!({
-                "title": preview(title, 250),
-                "url": url.as_str(),
-                "snippet": preview(result["description"].as_str().unwrap_or_default(), 800),
-            }))
+            let title = result["title"].as_str()?;
+            let snippet = result["description"].as_str().unwrap_or_default();
+            safe_search_result(title, link, snippet)
         })
         .take(limit)
         .collect()
@@ -1205,5 +1450,107 @@ mod tests {
             "image/png"
         );
         assert_eq!(anth["messages"][0]["content"][1]["source"]["data"], "AQID");
+    }
+
+    #[test]
+    fn searxng_search_fetches_json_and_filters_unsafe_urls() {
+        use super::*;
+        use std::{io::Write, net::TcpListener};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/search", listener.local_addr().unwrap())).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_nonblocking(false).unwrap();
+            let mut lines = BufReader::new(&stream).lines();
+            let req = lines.next().unwrap().unwrap();
+            assert!(req.starts_with("GET /search?q=rust+async&format=json"));
+            assert!(
+                lines
+                    .map_while(std::result::Result::ok)
+                    .take_while(|line| !line.is_empty())
+                    .any(|line| line.eq_ignore_ascii_case("authorization: bearer fixture-sx-token"))
+            );
+            let body = json!({"results": [
+                {"title": "Bad", "url": "file:///etc/passwd", "content": "nope"},
+                {"title": "Tokio", "url": "https://tokio.rs/", "content": "Async runtime"},
+                {"title": "Extra", "url": "https://example.com/", "content": "Ignored"}
+            ]})
+            .to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let result = search_searxng(
+            url,
+            Some("fixture-sx-token"),
+            "rust async",
+            1,
+            &Cancel::default(),
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(result["provider"], "searxng");
+        let items = result["results"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["url"], "https://tokio.rs/");
+        assert_eq!(items[0]["snippet"], "Async runtime");
+    }
+
+    #[test]
+    fn duckduckgo_search_parses_html_and_reports_challenge() {
+        use super::*;
+        use std::{io::Write, net::TcpListener};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/html/", listener.local_addr().unwrap())).unwrap();
+        let html = concat!(
+            r#"<div class="result"><a class="result__a" href="file:///tmp/bad">Bad</a></div>"#,
+            r#"<div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Frust-lang.org%2F&amp;rut=1"><b>Rust</b> &amp; Safety</a>"#,
+            r#"<a class="result__snippet">Fast &#x27;reliable&#x27; software.</a></div>"#,
+        );
+        let url_challenge = url.clone();
+        let server = thread::spawn(move || {
+            for (content_type, body) in [
+                ("text/html", html),
+                (
+                    "text/html",
+                    "<html><body>anomaly-modal verify you are human</body></html>",
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                for line in reader.by_ref().lines() {
+                    if line.unwrap_or_default().is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        let ok = search_duckduckgo(url, "rust", 5, &Cancel::default()).unwrap();
+        assert_eq!(ok["provider"], "duckduckgo");
+        let items = ok["results"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["title"], "Rust & Safety");
+        assert_eq!(items[0]["url"], "https://rust-lang.org/");
+        assert_eq!(items[0]["snippet"], "Fast 'reliable' software.");
+
+        let err = search_duckduckgo(url_challenge, "rust", 5, &Cancel::default()).unwrap_err();
+        server.join().unwrap();
+        assert!(err.to_string().to_ascii_lowercase().contains("challenge"));
     }
 }
