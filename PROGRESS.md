@@ -366,3 +366,11 @@ On Windows ConPTY / non-bracketed terminals, multiline pastes can arrive as rapi
 - The composer border shows temporary model activity and concrete public progress updates. Each update replaces the previous line, and updates stay outside the chat history. The current tool provides an activity label when the model sends no update.
 
 Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and the standard suite passed (73 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test). Separate 58-column pseudo-terminal smoke tests with a local mock provider verified that streamed updates replace each other in the composer, stay out of chat, and leave completed explore and execute cards visible. The opt-in benchmarks and real language-server test were not run.
+
+## Keep the latest user request active
+
+- Provider requests mark the latest user message as the current request, including requests sent after tool calls and when resuming a session.
+- Compaction sends earlier requests alongside their outcomes as reference history. The digest stays out of the system message and fits in the context left after the active turn.
+- Compacted tool responses retain clarifying questions and answers.
+
+Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and the standard test suite passed (72 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test). The CLI integration test completes a file edit and then starts a different file task in the same saved session. Context tests cover compacted history, current tool pairing, and long question answers. The opt-in benchmark and language-server test were not run.
