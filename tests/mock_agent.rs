@@ -356,7 +356,11 @@ jitter=false
                             serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
                         assert_eq!(result["exit_code"], 0, "{result}");
                         assert!(result["raw_output_id"].is_string());
-                        complete(connection, "Updated score to 42.", &[]);
+                        complete(
+                            connection,
+                            "[[progress]] Verifying the update\nUpdated score to 42.",
+                            &[],
+                        );
                     }
                     6 => {
                         assert!(

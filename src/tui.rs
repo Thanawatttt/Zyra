@@ -6,7 +6,8 @@ use crate::{
         osc52_copy_sequence, slice_lines, strip_terminal_escapes,
     },
     store::Session,
-    wire::{Cancel, Message},
+    tools::activity_target,
+    wire::{Call, Cancel, Message},
     workspace::preview,
 };
 use anyhow::Result;
@@ -260,6 +261,7 @@ struct State {
     model: String,
     mode: usize,
     status: String,
+    progress: Option<String>,
     busy: Option<Cancel>,
     busy_started: Option<Instant>,
     anim_tick: usize,
@@ -311,6 +313,7 @@ impl Default for State {
             model: String::new(),
             mode: 1,
             status: String::new(),
+            progress: None,
             busy: None,
             busy_started: None,
             anim_tick: 0,
@@ -425,6 +428,7 @@ impl State {
                 self.sessions = None;
                 self.scroll = 0;
                 self.status = "Ready".into();
+                self.progress = None;
                 for message in history {
                     self.message(message);
                 }
@@ -438,14 +442,26 @@ impl State {
                 }
                 self.message(message);
             }
-            Event::Delta(text) => self.stream.push_str(&text),
-            Event::Reset => self.stream.clear(),
+            Event::Delta(text) => {
+                if !text.trim().is_empty() {
+                    self.status = "Responding".into();
+                    self.progress = None;
+                }
+                self.stream.push_str(&text);
+            }
+            Event::Reset => {
+                self.stream.clear();
+                self.progress = None;
+            }
+            Event::ModelPending => self.status = "Thinking".into(),
+            Event::Progress(text) => self.progress = Some(text),
             Event::Status(text) => self.status = text,
             Event::Error(error) => {
                 if self.status == "Opening session" {
                     self.fatal = Some(error.clone());
                 }
                 self.status = "Needs attention".into();
+                self.progress = None;
                 self.approval_command = false;
                 self.message(Message::new("error", error));
             }
@@ -455,6 +471,7 @@ impl State {
                 self.approval = None;
                 self.question = None;
                 self.stream.clear();
+                self.progress = None;
                 if self.status != "Needs attention" {
                     self.status = "Ready".into();
                 }
@@ -467,6 +484,7 @@ impl State {
                 self.approval = Some(text);
             }
             Event::Question { prompt, reply } => {
+                self.progress = None;
                 self.question = Some(QuestionBox {
                     prompt,
                     reply,
@@ -1725,6 +1743,53 @@ fn hashlines(text: &str, width: usize, compact: bool, theme: Theme) -> Vec<Line<
     lines
 }
 
+fn activity_title(state: &State, width: usize, theme: Theme) -> Line<'static> {
+    let frames: &[&str] = if theme.ascii {
+        &["-", "\\", "|", "/"]
+    } else {
+        &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    };
+    let spinner = frames[state.anim_tick % frames.len()];
+    let status = match state.progress.as_deref().unwrap_or(&state.status) {
+        "" | "Ready" | "Working" => "Working",
+        other => other,
+    };
+    let elapsed = state
+        .busy_started
+        .map_or(0, |started| started.elapsed().as_secs());
+    let time = if elapsed < 60 {
+        format!("{elapsed}s")
+    } else {
+        format!("{}m {:02}s", elapsed / 60, elapsed % 60)
+    };
+    let label = format!(" {spinner} {} ", sanitize(status).replace('\n', " "));
+    let meta = format!("· {time} ");
+    let mut left = width.saturating_sub(2);
+    let show_time = label.width() + meta.width() <= left;
+    if show_time {
+        left -= meta.width();
+    }
+    let mut title = vec![Span::styled(
+        fit_text(&label, left, theme.ascii),
+        Style::default()
+            .fg(theme.purple)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if show_time {
+        let hint = "· Esc interrupts ";
+        let hint = if label.width() + hint.width() <= left {
+            hint
+        } else {
+            ""
+        };
+        title.push(Span::styled(
+            format!("{meta}{hint}"),
+            Style::default().fg(theme.muted),
+        ));
+    }
+    Line::from(title)
+}
+
 fn footer_line(state: &State, width: usize, theme: Theme) -> Line<'static> {
     let mode = ["Plan", "Ask", "Edit", "Auto", "YOLO"][state.mode.min(4)];
     let muted = Style::default().fg(theme.muted);
@@ -1880,13 +1945,10 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
         compact_paste,
         theme,
     );
-    let activity_height = u16::from(state.busy.is_some());
-    let height = (composer_lines.len().clamp(1, 5) as u16 + 2)
-        .min(area.height.saturating_sub(3 + activity_height));
-    let [header, body, activity, input, status] = Layout::vertical([
+    let height = (composer_lines.len().clamp(1, 5) as u16 + 2).min(area.height.saturating_sub(3));
+    let [header, body, input, status] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
-        Constraint::Length(activity_height),
         Constraint::Length(height),
         Constraint::Length(1),
     ])
@@ -1964,15 +2026,28 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
         visible.extend(streamed.into_iter().rev());
         visible.push(Line::default());
     }
-    // Build a lookup from tool_call_id -> tool name so tool cards show `● edit` instead of `Tool`.
-    let mut call_names = std::collections::HashMap::<&str, &str>::new();
-    for msg in &state.messages {
-        for call in &msg.calls {
-            call_names.insert(call.id.as_str(), call.name.as_str());
-        }
-    }
+    let mut pending_calls = std::collections::HashMap::<&str, &Call>::new();
+    let messages: Vec<_> = state
+        .messages
+        .iter()
+        .map(|message| {
+            let call = if message.role == "tool" {
+                message
+                    .call_id
+                    .as_deref()
+                    .and_then(|id| pending_calls.remove(id))
+            } else {
+                if matches!(message.role.as_str(), "assistant" | "user") {
+                    pending_calls.clear();
+                    pending_calls.extend(message.calls.iter().map(|call| (call.id.as_str(), call)));
+                }
+                None
+            };
+            (message, call)
+        })
+        .collect();
     let mut latest_edit = None;
-    for message in state.messages.iter().rev() {
+    for (message, call) in messages.into_iter().rev() {
         if message.role == "user" {
             let text = message
                 .display
@@ -2008,13 +2083,11 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
         if message.role == "tool" {
             let decoded = serde_json::from_str::<serde_json::Value>(&message.content).ok();
             let failed = decoded.as_ref().is_some_and(|v| {
-                v.get("error").is_some() || v["exit_code"].as_i64().is_some_and(|c| c != 0)
+                v.get("error").is_some()
+                    || v["exit_code"].as_i64().is_some_and(|c| c != 0)
+                    || matches!(v["status"].as_str(), Some("cancelled" | "timeout"))
             });
-            let tool_name = message
-                .call_id
-                .as_deref()
-                .and_then(|id| call_names.get(id).copied())
-                .unwrap_or("tool");
+            let tool_name = call.map_or("tool", |call| call.name.as_str());
             let dot = if theme.ascii {
                 if failed { "!" } else { "*" }
             } else {
@@ -2067,10 +2140,15 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
                 continue;
             }
             let summary = if state.details {
-                decoded
+                let body = decoded
                     .as_ref()
                     .and_then(|v| serde_json::to_string_pretty(v).ok())
-                    .unwrap_or_else(|| message.content.clone())
+                    .unwrap_or_else(|| message.content.clone());
+                if let Some(id) = decoded.as_ref().and_then(|v| v["raw_output_id"].as_str()) {
+                    format!("/output {id}\n{body}")
+                } else {
+                    body
+                }
             } else {
                 tool_label(decoded.as_ref())
             };
@@ -2095,20 +2173,29 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
             })
             .collect();
             visible.extend(detail_lines.into_iter().rev());
-            visible.push(Line::from(vec![
+            let title = match tool_name {
+                "web_search" => "Web search",
+                "ask_user" => "Question",
+                name => name,
+            };
+            let mut heading = vec![
                 Span::styled(format!(" {dot} "), Style::default().fg(dot_color)),
                 Span::styled(
-                    match tool_name {
-                        "web_search" => "Web search",
-                        "ask_user" => "Question",
-                        name => name,
-                    }
-                    .to_owned(),
+                    title.to_owned(),
                     Style::default()
                         .fg(if failed { theme.amber } else { Color::Reset })
                         .add_modifier(Modifier::BOLD),
                 ),
-            ]));
+            ];
+            let width = width.saturating_sub(title.width() + 6);
+            if width > 0
+                && let Some(action) = call.and_then(activity_target)
+            {
+                let action = sanitize(&action).replace('\n', " ");
+                heading.push(Span::styled(" · ", Style::default().fg(theme.muted)));
+                heading.push(Span::raw(fit_text(&action, width, theme.ascii)));
+            }
+            visible.push(Line::from(heading));
             visible.push(Line::default());
             continue;
         }
@@ -2295,61 +2382,6 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
         );
     }
 
-    if state.busy.is_some() && activity.height > 0 {
-        let frames: &[&str] = if theme.ascii {
-            &["-", "\\", "|", "/"]
-        } else {
-            &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-        };
-        let spinner = frames[state.anim_tick % frames.len()];
-        let label = sanitize(&state.status);
-        let label = if label.is_empty() || label == "Ready" {
-            "Working…".to_owned()
-        } else if label == "Working" {
-            let dots = ".".repeat((state.anim_tick / 3) % 4);
-            format!("Working{dots}")
-        } else {
-            label
-        };
-        let elapsed = state
-            .busy_started
-            .map_or(0.0, |t| t.elapsed().as_secs_f32());
-        let elapsed_str = if elapsed >= 60.0 {
-            format!(
-                "{}m {:02}s",
-                (elapsed / 60.0) as u64,
-                (elapsed % 60.0) as u64
-            )
-        } else {
-            format!("{elapsed:.1}s")
-        };
-        let mut spans = vec![
-            Span::styled(
-                format!(" {spinner} "),
-                Style::default()
-                    .fg(theme.purple)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                label,
-                Style::default()
-                    .fg(theme.purple)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(" · {elapsed_str}"),
-                Style::default().fg(theme.muted),
-            ),
-        ];
-        if activity.width >= 48 {
-            spans.push(Span::styled(
-                " · esc to interrupt",
-                Style::default().fg(theme.muted),
-            ));
-        }
-        frame.render_widget(Paragraph::new(Line::from(spans)), activity);
-    }
-
     let (row, col) = cursor_pos;
     let rows = usize::from(input.height.saturating_sub(2));
     let first = row.saturating_sub(rows.saturating_sub(1));
@@ -2364,6 +2396,11 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
         .borders(Borders::TOP | Borders::BOTTOM)
         .border_type(BorderType::Plain)
         .border_style(Style::default().fg(border_color));
+    let block = if state.busy.is_some() {
+        block.title(activity_title(state, usize::from(input.width), theme))
+    } else {
+        block
+    };
     let display_lines: Vec<Line<'static>> = if state.buf.is_empty() {
         let hint = "Ask Zyra or type / for commands";
         vec![Line::from(vec![
@@ -3310,11 +3347,28 @@ fn tool_label(value: Option<&serde_json::Value>) -> String {
         }
     }
     if let Some(ms) = v["elapsed_ms"].as_u64() {
-        let out_hint = v["raw_output_id"]
-            .as_str()
-            .map(|id| format!(" · /output {id}"))
-            .unwrap_or_default();
-        return format!("{} · {ms} ms{out_hint}", v["exit_code"]);
+        let result = match v["status"].as_str() {
+            Some("timeout") => "Timed out".into(),
+            Some("cancelled") => "Cancelled".into(),
+            _ => v["exit_code"]
+                .as_i64()
+                .map_or_else(|| "Process ended".into(), |code| format!("Exit {code}")),
+        };
+        return format!("{result} · {ms} ms");
+    }
+    if let Some(paths) = v["paths"].as_array() {
+        let found = format!(
+            "{} {} shown",
+            paths.len(),
+            if paths.len() == 1 { "path" } else { "paths" }
+        );
+        return match v["scanned"].as_u64() {
+            Some(scanned) => {
+                let unit = if scanned == 1 { "file" } else { "files" };
+                format!("Scanned {scanned} {unit} · {found}")
+            }
+            None => found,
+        };
     }
     if let Some(matches) = v["matches"].as_array() {
         return format!("{} matches", matches.len());
@@ -3531,27 +3585,55 @@ mod tests {
     }
 
     #[test]
-    fn renders_animated_working_indicator_above_composer() {
-        let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+    fn thinking_uses_the_composer_border_and_clears_without_a_chat_message() {
+        let mut terminal = Terminal::new(TestBackend::new(42, 16)).unwrap();
+        let (requests, _) = std::sync::mpsc::channel();
         let mut state = State {
             busy: Some(Cancel::default()),
             busy_started: Some(Instant::now()),
-            status: "Working".into(),
             anim_tick: 6,
             ..State::default()
         };
         let theme = Theme::load();
+        state.buf.insert_text("Keep this draft");
+        assert!(state.event(Event::ModelPending, &requests));
         terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
-        let rendered: String = terminal
+        let border: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(42)
+            .nth(12)
+            .unwrap()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(border.contains("Thinking"));
+        assert!(state.event(Event::Progress("Checking project files".into()), &requests));
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let first = terminal
             .backend()
             .buffer()
             .content
             .iter()
-            .map(|c| c.symbol())
-            .collect();
-        assert!(rendered.contains("Working.."));
-        assert!(rendered.contains("esc to interrupt"));
-        state.anim_tick = 9;
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(first.contains("Checking project files"));
+        assert!(state.event(Event::Progress("Running tests".into()), &requests));
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let second = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(second.contains("Running tests"));
+        assert!(!second.contains("Checking project files"));
+        assert!(state.messages.is_empty());
+        assert!(state.event(Event::Delta("Reply".into()), &requests));
+        assert_eq!(state.status, "Responding");
+        assert!(state.event(Event::Done, &requests));
         terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
         let rendered2: String = terminal
             .backend()
@@ -3560,7 +3642,9 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(rendered2.contains("Working..."));
+        assert!(!rendered2.contains("Thinking"));
+        assert!(!rendered2.contains("Running tests"));
+        assert!(rendered2.contains("Keep this draft"));
     }
 
     #[test]
@@ -3686,9 +3770,61 @@ mod tests {
             "elapsed_ms": 12,
             "raw_output_id": "abc123"
         })));
-        assert!(label.contains("/output abc123"));
+        assert_eq!(label, "Exit 0 · 12 ms");
         let cp = tool_label(Some(&serde_json::json!({"checkpoint": "deadbeef1234"})));
         assert!(cp.contains("/diff deadbeef1234"));
+    }
+
+    #[test]
+    fn compact_tool_cards_show_the_right_action_when_ids_repeat() {
+        let mut state = State::default();
+        for (name, args, result) in [
+            (
+                "explore",
+                serde_json::json!({"query":"server","glob":"src/**"}),
+                serde_json::json!({"paths":["src/server.js"],"scanned":27}),
+            ),
+            (
+                "execute",
+                serde_json::json!({"program":"cargo","args":["test","--locked"]}),
+                serde_json::json!({"exit_code":0,"elapsed_ms":15,"raw_output_id":"example-output"}),
+            ),
+        ] {
+            state.message(Message::new("user", "Check the project"));
+            let mut assistant = Message::new("assistant", "");
+            assistant.calls.push(Call {
+                id: "same-id".into(),
+                name: name.into(),
+                arguments: args.to_string(),
+            });
+            state.message(assistant);
+            state.message(Message::tool("same-id", &result));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(54, 24)).unwrap();
+        let theme = Theme::load();
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(rendered.contains("explore · server in src/**"));
+        assert!(rendered.contains("Scanned 27 files · 1 path shown"));
+        assert!(rendered.contains("execute · cargo test --locked"));
+        assert!(rendered.contains("Exit 0 · 15 ms"));
+        assert!(!rendered.contains("example-output"));
+        state.details = true;
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let expanded: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(expanded.contains("/output example-output"));
     }
 
     #[test]

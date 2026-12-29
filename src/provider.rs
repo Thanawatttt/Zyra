@@ -37,6 +37,7 @@ impl std::error::Error for Failure {}
 type Result<T> = std::result::Result<T, Failure>;
 
 pub enum Notice<'a> {
+    Requesting,
     Delta(&'a str),
     Reset,
     Retry { attempt: u32, delay: Duration },
@@ -333,6 +334,7 @@ impl Backend {
             if cancel.active() {
                 return Err(Failure::Cancelled);
             }
+            emit(Notice::Requesting);
             match self.once(model, history, tools, stream, cancel, emit) {
                 Err(Failure::Temporary(reason, after)) if attempt < attempts => {
                     let base = retry
