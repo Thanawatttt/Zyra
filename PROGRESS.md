@@ -374,3 +374,11 @@ Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and the stan
 - Compacted tool responses retain clarifying questions and answers.
 
 Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and the standard test suite passed (72 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test). The CLI integration test completes a file edit and then starts a different file task in the same saved session. Context tests cover compacted history, current tool pairing, and long question answers. The opt-in benchmark and language-server test were not run.
+
+## Persistent manual and automatic context compaction
+
+- `/compact` saves a context checkpoint immediately. Automatic compaction uses the configured context threshold, and later requests and resumed sessions reuse the saved boundary and tool-output reductions. The SQLite transcript remains available in full.
+- `/compact preview` shows the estimated change without saving a checkpoint. Manual and automatic compaction show a temporary composer status and estimated token counts.
+- Compaction keeps the newest user request, paired tool exchanges, and explicit answers to clarifying questions.
+
+Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and all standard tests passed (77 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test). Two 58-column pseudo-terminal smoke tests with a local mock provider verified automatic and manual compaction, the transient status, a read-only preview, and reuse after resuming with automatic compaction disabled. The opt-in benchmarks and real language-server test were not run.

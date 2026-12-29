@@ -108,6 +108,8 @@ Press `Shift+Tab` to cycle modes or open `/mode` to choose one.
 | Workspace and jobs | `/files`, `/search`, `/symbols <path>`, `/lsp`, `/index`, `/deps <path>`, `/bg <cmd>`, `/jobs`, `/job <id>`, `/kill <id>`, `/skills`, `/skill <name>`, `/skill run <name> <task>`, `/mcp`, `/mcp tools <server>`, `/subagents`, `/queue` |
 | Checkpoints and context | `/checkpoints`, `/diff [id]`, `/undo`, `/redo`, `/rewind <id>`, `/output [id]`, `/compact`, `/compression`, `/usage`, `/status`, `/doctor`, `/help` |
 
+Zyra automatically compacts older context at `[context].compact_threshold` (85% of the estimated input budget by default). Run `/compact` to compact the current session now, or `/compact preview` to inspect the estimated savings. The composer briefly shows **Compacting context**, followed by the estimated before and after token counts. The compacted context is reused on later requests and after resuming the session. The full conversation remains available in history and exports.
+
 Set `NO_COLOR=1` to disable ANSI colors or `ZYRA_ASCII=1` for ASCII borders and glyphs.
 
 </details>

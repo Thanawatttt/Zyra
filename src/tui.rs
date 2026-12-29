@@ -262,6 +262,7 @@ struct State {
     mode: usize,
     status: String,
     progress: Option<String>,
+    compaction: Option<CompactionActivity>,
     busy: Option<Cancel>,
     busy_started: Option<Instant>,
     anim_tick: usize,
@@ -314,6 +315,7 @@ impl Default for State {
             mode: 1,
             status: String::new(),
             progress: None,
+            compaction: None,
             busy: None,
             busy_started: None,
             anim_tick: 0,
@@ -429,6 +431,7 @@ impl State {
                 self.scroll = 0;
                 self.status = "Ready".into();
                 self.progress = None;
+                self.compaction = None;
                 for message in history {
                     self.message(message);
                 }
@@ -463,6 +466,7 @@ impl State {
                 self.status = "Needs attention".into();
                 self.progress = None;
                 self.approval_command = false;
+                self.compaction = None;
                 self.message(Message::new("error", error));
             }
             Event::Done => {
@@ -527,17 +531,29 @@ impl State {
                 used,
                 window,
                 reserve,
-                compacted,
             } => {
                 self.context_used = used;
                 self.context_window = window;
                 self.reserve_tokens = reserve;
-                if compacted {
-                    self.status = format!(
-                        "Auto-compacted · ~{} / {}",
-                        format_k(used),
-                        format_k(window)
-                    );
+            }
+            Event::Compacting => {
+                self.compaction = Some(CompactionActivity {
+                    started: Instant::now(),
+                    finished: None,
+                });
+            }
+            Event::Compacted { before, after } => {
+                if let Some(activity) = &mut self.compaction {
+                    let label = if after < before {
+                        format!(
+                            "Compacted context · {} → {}",
+                            format_k(before),
+                            format_k(after)
+                        )
+                    } else {
+                        "Context already compact".into()
+                    };
+                    activity.finished = Some((Instant::now(), label));
                 }
             }
             Event::Tasks(tasks) => self.tasks = tasks,
@@ -1490,7 +1506,17 @@ pub fn run(
                 let _ = io::stdout().write_all(seq.as_bytes());
                 let _ = io::stdout().flush();
             }
-            if state.busy.is_some() && last_draw.elapsed() >= Duration::from_millis(90) {
+            if state
+                .compaction
+                .as_ref()
+                .is_some_and(|activity| activity.label().is_none())
+            {
+                state.compaction = None;
+                state.dirty = true;
+            }
+            if (state.busy.is_some() || state.compaction.is_some())
+                && last_draw.elapsed() >= Duration::from_millis(90)
+            {
                 state.anim_tick = state.anim_tick.wrapping_add(1);
                 state.dirty = true;
             }
@@ -1743,6 +1769,21 @@ fn hashlines(text: &str, width: usize, compact: bool, theme: Theme) -> Vec<Line<
     lines
 }
 
+struct CompactionActivity {
+    started: Instant,
+    finished: Option<(Instant, String)>,
+}
+
+impl CompactionActivity {
+    fn label(&self) -> Option<&str> {
+        match &self.finished {
+            Some((finished, _)) if finished.elapsed() >= Duration::from_millis(1250) => None,
+            Some((_, label)) if self.started.elapsed() >= Duration::from_millis(350) => Some(label),
+            _ => Some("Compacting context"),
+        }
+    }
+}
+
 fn activity_title(state: &State, width: usize, theme: Theme) -> Line<'static> {
     let frames: &[&str] = if theme.ascii {
         &["-", "\\", "|", "/"]
@@ -1750,7 +1791,14 @@ fn activity_title(state: &State, width: usize, theme: Theme) -> Line<'static> {
         &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
     };
     let spinner = frames[state.anim_tick % frames.len()];
-    let status = match state.progress.as_deref().unwrap_or(&state.status) {
+    let compaction = state
+        .compaction
+        .as_ref()
+        .and_then(CompactionActivity::label);
+    let status = match compaction
+        .or(state.progress.as_deref())
+        .unwrap_or(&state.status)
+    {
         "" | "Ready" | "Working" => "Working",
         other => other,
     };
@@ -1765,7 +1813,7 @@ fn activity_title(state: &State, width: usize, theme: Theme) -> Line<'static> {
     let label = format!(" {spinner} {} ", sanitize(status).replace('\n', " "));
     let meta = format!("· {time} ");
     let mut left = width.saturating_sub(2);
-    let show_time = label.width() + meta.width() <= left;
+    let show_time = compaction.is_none() && label.width() + meta.width() <= left;
     if show_time {
         left -= meta.width();
     }
@@ -2396,7 +2444,7 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
         .borders(Borders::TOP | Borders::BOTTOM)
         .border_type(BorderType::Plain)
         .border_style(Style::default().fg(border_color));
-    let block = if state.busy.is_some() {
+    let block = if state.busy.is_some() || state.compaction.is_some() {
         block.title(activity_title(state, usize::from(input.width), theme))
     } else {
         block
@@ -3645,6 +3693,40 @@ mod tests {
         assert!(!rendered2.contains("Thinking"));
         assert!(!rendered2.contains("Running tests"));
         assert!(rendered2.contains("Keep this draft"));
+    }
+
+    #[test]
+    fn quick_compaction_shows_in_the_composer_without_entering_chat() {
+        let (requests, _) = std::sync::mpsc::channel();
+        let mut state = State::default();
+        let theme = Theme::load();
+        state.event(Event::Compacting, &requests);
+        state.event(
+            Event::Compacted {
+                before: 12_000,
+                after: 4_000,
+            },
+            &requests,
+        );
+        let mut terminal = Terminal::new(TestBackend::new(46, 16)).unwrap();
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let status: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(46)
+            .nth(12)
+            .unwrap()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(status.contains("Compacting context"));
+        state.compaction.as_mut().unwrap().started -= Duration::from_millis(400);
+        assert_eq!(
+            state.compaction.as_ref().unwrap().label(),
+            Some("Compacted context · 12.0k → 4.0k")
+        );
+        assert!(state.messages.is_empty());
     }
 
     #[test]

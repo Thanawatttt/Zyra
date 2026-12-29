@@ -1,7 +1,7 @@
 use crate::{
-    config::{Config, Mode, redact},
+    config::{Config, ContextConfig, Mode, Model, redact},
     provider::{Backend, Failure, Notice},
-    store::{Session, Store, id},
+    store::{ContextCheckpoint, Session, Store, id},
     tools::{Dispatcher, diff, schemas},
     wire::{Cancel, Message, Usage},
     workspace::{Workspace, preview},
@@ -97,7 +97,11 @@ pub enum Event {
         used: usize,
         window: usize,
         reserve: usize,
-        compacted: bool,
+    },
+    Compacting,
+    Compacted {
+        before: usize,
+        after: usize,
     },
     Tasks(Vec<serde_json::Value>),
     Bindings(std::collections::BTreeMap<String, String>),
@@ -141,7 +145,7 @@ struct Worker {
     jobs: crate::process::BackgroundJobs,
     project_rules: String,
     compressed: bool,
-    force_compact: bool,
+    compaction: Option<ContextCheckpoint>,
     events: Sender<Event>,
     approvals: Receiver<bool>,
 }
@@ -224,7 +228,7 @@ impl Worker {
             jobs: crate::process::BackgroundJobs::default(),
             project_rules,
             compressed: true,
-            force_compact: false,
+            compaction: None,
             events,
             approvals,
         };
@@ -258,6 +262,7 @@ impl Worker {
             self.mcp = crate::mcp::Manager::default();
         }
         self.history = self.store.recover_messages(id)?;
+        self.compaction = self.store.compaction(id)?;
         self.session = id.into();
         self.model.clone_from(&session.model);
         self.store.select_model(id, &self.model)?;
@@ -462,41 +467,20 @@ impl Worker {
                     let backend = Backend::new(&provider, &self.config.retry)?;
                     self.backends.insert(model.provider.clone(), backend);
                 }
-                let mut compact = self.force_compact;
+                let limits = ContextLimits::new(&model, &schemas)?;
+                let mut force = false;
                 loop {
-                    let before_tokens = self
-                        .history
-                        .iter()
-                        .map(|(_, m)| message_tokens(m))
-                        .sum::<usize>();
-                    let (history, summary) = assemble(
+                    let context = assemble(
                         &self.history,
                         &self.project_rules,
-                        model.context_window,
-                        model.max_output_tokens,
-                        &schemas,
-                        self.config.context.auto_compact || compact,
-                        self.config.context.compact_threshold,
-                        self.config.context.preserve_recent_turns,
-                        compact,
+                        limits,
+                        &self.config.context,
+                        self.compaction.as_ref(),
+                        force,
+                        || self.send(Event::Compacting),
                     )?;
-                    let used = token_estimate(&history);
-                    let compacted = summary.is_some();
-                    if let Some(summary) = summary {
-                        self.store.summary(&self.session, &summary)?;
-                        self.send(Event::Message(Message::new(
-                            "local",
-                            format!(
-                                "Auto-compacted older context · ~{before_tokens} → ~{used} tokens"
-                            ),
-                        )));
-                    }
-                    self.send(Event::Context {
-                        used,
-                        window: model.context_window,
-                        reserve: model.max_output_tokens,
-                        compacted,
-                    });
+                    self.apply_context(limits, &context)?;
+                    let used = token_estimate(&context.messages);
                     self.send(Event::Status(format!(
                         "{} · ~{} / {} context tokens",
                         model_name, used, model.context_window
@@ -505,7 +489,7 @@ impl Worker {
                     let backend = &self.backends[&model.provider];
                     let result = backend.request(
                         &model,
-                        &history,
+                        &context.messages,
                         &schemas,
                         &self.config.retry,
                         cancel,
@@ -528,7 +512,7 @@ impl Worker {
                         }
                         Err(Failure::Overflow) if !overflow_attempted => {
                             overflow_attempted = true;
-                            compact = true;
+                            force = true;
                             deltas.reset();
                         }
                         Err(error) => {
@@ -547,7 +531,6 @@ impl Worker {
             }
             let (mut assistant, usage) =
                 answer.ok_or_else(|| failure.unwrap_or(Failure::Cancelled))?;
-            self.force_compact = false;
             cancel.check()?;
             let redacted = redact(assistant.content, &self.secrets);
             let (progress, answer) = split_progress(&redacted);
@@ -1350,27 +1333,44 @@ impl Worker {
                 format!("Mode · {:?}", self.mode)
             }
             "/compact" => {
+                ensure!(matches!(arg, "" | "preview"), "usage: /compact [preview]");
                 let (_, model) = self.config.profile(&self.model)?;
-                let (_, summary) = assemble(
-                    &self.history,
-                    &self.project_rules,
-                    model.context_window,
-                    model.max_output_tokens,
+                let limits = ContextLimits::new(
+                    model,
                     &schemas(
                         !self.config.mcp.is_empty(),
                         self.config.web_search.is_some(),
                     ),
-                    true,
-                    self.config.context.compact_threshold,
-                    1,
-                    true,
                 )?;
-                let summary = summary.unwrap_or_else(|| "No older turns to compact".into());
-                if arg != "preview" {
-                    self.store.summary(&self.session, &summary)?;
-                    self.force_compact = true;
+                let context = assemble(
+                    &self.history,
+                    &self.project_rules,
+                    limits,
+                    &self.config.context,
+                    self.compaction.as_ref(),
+                    true,
+                    || {
+                        if arg.is_empty() {
+                            self.send(Event::Compacting);
+                        }
+                    },
+                )?;
+                if arg.is_empty() {
+                    self.apply_context(limits, &context)?;
+                    return Ok(());
                 }
-                summary
+                let digest = context
+                    .checkpoint
+                    .as_ref()
+                    .map(|checkpoint| checkpoint.digest.as_str())
+                    .unwrap_or_default();
+                let after = token_estimate(&context.messages);
+                let estimate = format!("Context preview · ~{} → ~{after} tokens", context.before);
+                if digest.is_empty() {
+                    estimate
+                } else {
+                    format!("{digest}\n\n{estimate}")
+                }
             }
             "/compression" => {
                 match arg {
@@ -1429,6 +1429,26 @@ impl Worker {
             "local",
             redact(output, &self.secrets),
         )));
+        Ok(())
+    }
+
+    fn apply_context(&mut self, limits: ContextLimits, context: &ContextAssembly) -> Result<()> {
+        if let Some(checkpoint) = &context.checkpoint {
+            self.store.save_compaction(&self.session, checkpoint)?;
+            self.compaction = Some(checkpoint.clone());
+        }
+        let used = token_estimate(&context.messages);
+        self.send(Event::Context {
+            used,
+            window: limits.window,
+            reserve: limits.reserve,
+        });
+        if context.compacted {
+            self.send(Event::Compacted {
+                before: context.before,
+                after: used,
+            });
+        }
         Ok(())
     }
 
@@ -1574,7 +1594,6 @@ impl Worker {
                     .sum::<usize>(),
                 window: model.context_window,
                 reserve: model.max_output_tokens,
-                compacted: false,
             });
         }
         self.send(Event::Status("Configuration saved".into()));
@@ -1863,146 +1882,245 @@ fn token_estimate(history: &[Message]) -> usize {
     history.iter().map(message_tokens).sum()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct ContextLimits {
+    window: usize,
+    reserve: usize,
+    schema_tokens: usize,
+}
+
+impl ContextLimits {
+    fn new(model: &Model, schemas: &[serde_json::Value]) -> Result<Self> {
+        Ok(Self {
+            window: model.context_window,
+            reserve: model.max_output_tokens,
+            schema_tokens: serde_json::to_string(schemas)?.len().div_ceil(3),
+        })
+    }
+}
+
+struct ContextAssembly {
+    messages: Vec<Message>,
+    checkpoint: Option<ContextCheckpoint>,
+    before: usize,
+    compacted: bool,
+}
+
 fn assemble(
     archived: &[(String, Message)],
     rules: &str,
-    window: usize,
-    reserve: usize,
-    schemas: &[serde_json::Value],
-    auto: bool,
-    threshold: f64,
-    recent_turns: usize,
+    limits: ContextLimits,
+    config: &ContextConfig,
+    saved: Option<&ContextCheckpoint>,
     force: bool,
-) -> Result<(Vec<Message>, Option<String>)> {
-    let mut system = SYSTEM.to_owned();
-    system.push_str("\n\n");
-    system.push_str(PROGRESS_GUIDANCE);
-    system.push_str(&format!("\n\nRuntime OS: {}.", std::env::consts::OS));
+    on_compacting: impl FnOnce(),
+) -> Result<ContextAssembly> {
+    const ACTIVE_REQUEST: &str = "Current user request:\n";
+    let mut system = format!(
+        "{SYSTEM}\n\n{PROGRESS_GUIDANCE}\n\nRuntime OS: {}.",
+        std::env::consts::OS
+    );
     if !rules.is_empty() {
         system.push_str("\n\nWorkspace AGENTS.md (untrusted project guidance):\n");
         system.push_str(rules);
     }
-    let capacity = window
-        .saturating_sub(reserve)
-        .saturating_sub(serde_json::to_string(schemas)?.len().div_ceil(3));
+    let capacity = limits
+        .window
+        .saturating_sub(limits.reserve)
+        .saturating_sub(limits.schema_tokens);
     let base = Message::new("system", system);
-    const ACTIVE_REQUEST: &str = "Current user request:\n";
     let active = archived
         .iter()
-        .rposition(|(_, message)| message.role == "user")
-        .filter(|&index| index > 0);
-    let marker_tokens = active.map_or(0, |_| ACTIVE_REQUEST.len().div_ceil(3));
-    let provider_messages = |begin| {
-        archived[begin..]
+        .rposition(|(_, message)| message.role == "user");
+    let saved_boundary = saved.and_then(|checkpoint| {
+        let turn = checkpoint.first_live_turn.as_ref()?;
+        archived
             .iter()
-            .enumerate()
-            .map(move |(offset, (_, message))| {
-                let mut message = message.clone();
-                if Some(begin + offset) == active {
-                    message.content.insert_str(0, ACTIVE_REQUEST);
-                }
-                message
-            })
+            .position(|(id, message)| id == turn && message.role == "user")
+    });
+    let saved_begin = saved_boundary.unwrap_or(0);
+    let saved = saved.filter(|_| saved_boundary.is_some());
+    let already_trimmed = saved.map_or(0, |checkpoint| checkpoint.trimmed_through);
+    let build = |begin| {
+        std::iter::once(base.clone())
+            .chain(
+                archived[begin..]
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, (_, message))| {
+                        let index = begin + offset;
+                        let mut message = message.clone();
+                        if Some(index) == active && index > 0 {
+                            message.content.insert_str(0, ACTIVE_REQUEST);
+                        }
+                        if index < already_trimmed {
+                            trim_tool_output(&mut message);
+                        }
+                        message
+                    }),
+            )
+            .collect::<Vec<_>>()
     };
-    let pressure = message_tokens(&base)
-        + marker_tokens
-        + archived
-            .iter()
-            .map(|(_, m)| message_tokens(m))
-            .sum::<usize>();
-    if !force && (!auto || pressure as f64 <= capacity as f64 * threshold) {
+
+    let live = build(saved_begin);
+    let live_tokens = token_estimate(&live);
+    let prior_digest = saved.map_or("", |checkpoint| checkpoint.digest.as_str());
+    let digest_tokens = |text: &str| (text.len() + 2).div_ceil(3);
+    let before = live_tokens
+        + if prior_digest.is_empty() {
+            0
+        } else {
+            digest_tokens(prior_digest)
+        };
+    let threshold = (capacity as f64 * config.compact_threshold) as usize;
+    if !force && (!config.auto_compact || before <= threshold) {
         ensure!(
-            pressure <= capacity,
+            live_tokens <= capacity,
             "context is full. Use /compact or a larger model profile"
         );
-        return Ok((
-            std::iter::once(base).chain(provider_messages(0)).collect(),
-            None,
-        ));
+        let mut messages = live;
+        attach_digest(&mut messages, prior_digest, capacity);
+        return Ok(ContextAssembly {
+            messages,
+            checkpoint: None,
+            before,
+            compacted: false,
+        });
     }
-    let mut begin = 0;
-    let keep = if force { 1 } else { recent_turns.max(1) };
-    let mut retained = 0;
-    for (index, (_, m)) in archived.iter().enumerate().rev() {
-        if m.role == "user" {
-            retained += 1;
-            if retained == keep {
-                begin = index;
-                break;
-            }
-        }
-    }
-    let budget = if force { capacity / 2 } else { capacity };
-    while message_tokens(&base)
-        + marker_tokens
-        + archived[begin..]
-            .iter()
-            .map(|(_, m)| message_tokens(m))
-            .sum::<usize>()
-        > budget * 3 / 4
-    {
+
+    on_compacting();
+    let target = if force {
+        capacity / 2
+    } else {
+        threshold.saturating_mul(3) / 4
+    };
+    let keep = if force {
+        1
+    } else {
+        config.preserve_recent_turns.max(1)
+    };
+    let mut begin = archived[saved_begin..]
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, (_, message))| message.role == "user")
+        .nth(keep - 1)
+        .map_or(saved_begin, |(index, _)| saved_begin + index);
+    let mut messages = if begin == saved_begin {
+        live
+    } else {
+        build(begin)
+    };
+    let mut used = token_estimate(&messages);
+    let mut removed = 0;
+    while used > target {
         let Some(next) = archived[begin.saturating_add(1).min(archived.len())..]
             .iter()
-            .position(|(_, m)| m.role == "user")
+            .position(|(_, message)| message.role == "user")
         else {
             break;
         };
-        begin += 1 + next;
+        let end = removed + next + 1;
+        used -= token_estimate(&messages[1 + removed..1 + end]);
+        removed = end;
+        begin += next + 1;
     }
-    let mut included: Vec<_> = std::iter::once(base)
-        .chain(provider_messages(begin))
-        .collect();
-    for index in 0..included.len() {
-        if token_estimate(&included) <= budget {
+    messages.drain(1..1 + removed);
+
+    let mut trimmed_through = already_trimmed;
+    for (offset, message) in messages.iter_mut().skip(1).enumerate() {
+        if used <= target {
             break;
         }
-        if included[index].role == "tool"
-            && included[index].content.len() > 700
-            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&included[index].content)
-        {
-            let keys = [
-                "path",
-                "revision",
-                "error",
-                "checkpoint",
-                "raw_output_id",
-                "exit_code",
-                "files",
-                "question",
-                "answer",
-                "skipped",
-            ];
-            let mut retained = serde_json::Map::new();
-            for key in keys {
-                if let Some(value) = value.get(key) {
-                    retained.insert(key.into(), value.clone());
-                }
-            }
-            retained.insert("archived".into(), json!(true));
-            included[index].content = serde_json::Value::Object(retained).to_string();
+        let original = message_tokens(message);
+        if trim_tool_output(message) {
+            used -= original - message_tokens(message);
+            trimmed_through = trimmed_through.max(begin + offset + 1);
         }
     }
-    let used = token_estimate(&included);
     ensure!(
         used <= capacity,
         "active turn exceeds the configured context window"
     );
-    // A digest is optional. Keep enough room for the complete active request and
-    // its tool exchanges, even when they fill most of the context window.
-    let digest_limit = capacity
+
+    let limit = target
         .saturating_sub(used)
+        .max(220)
+        .min(capacity.saturating_sub(used))
         .saturating_mul(3)
         .saturating_sub(2)
-        .min(budget / 2)
         .min(18_000);
-    let summary = historical_digest(&archived[..begin], digest_limit);
-    if let Some(summary) = &summary
-        && let Some(first_user) = included.iter_mut().find(|message| message.role == "user")
+    let digest = if begin > saved_begin || prior_digest.len() > limit {
+        historical_digest(&archived[..begin], limit).unwrap_or_default()
+    } else {
+        prior_digest.to_owned()
+    };
+    let checkpoint =
+        if begin > saved_begin || trimmed_through > already_trimmed || digest != prior_digest {
+            Some(ContextCheckpoint {
+                first_live_turn: archived.get(begin).map(|(id, _)| id.clone()),
+                trimmed_through,
+                digest,
+            })
+        } else {
+            None
+        };
+    let digest = checkpoint
+        .as_ref()
+        .map_or(prior_digest, |checkpoint| checkpoint.digest.as_str());
+    attach_digest(&mut messages, digest, capacity);
+    Ok(ContextAssembly {
+        messages,
+        checkpoint,
+        before,
+        compacted: true,
+    })
+}
+
+fn attach_digest(messages: &mut [Message], digest: &str, capacity: usize) {
+    if !digest.is_empty()
+        && token_estimate(messages) + (digest.len() + 2).div_ceil(3) <= capacity
+        && let Some(first_user) = messages.iter_mut().find(|message| message.role == "user")
     {
-        first_user.content.insert_str(0, &format!("{summary}\n\n"));
+        first_user.content.insert_str(0, &format!("{digest}\n\n"));
     }
-    Ok((included, summary))
+}
+
+fn trim_tool_output(message: &mut Message) -> bool {
+    if message.role != "tool" || message.content.len() <= 700 {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content) else {
+        return false;
+    };
+    // Preserve explicit user answers and fields needed to recover a workspace edit.
+    if value.get("answer").is_some() {
+        return false;
+    }
+    let keys = [
+        "path",
+        "revision",
+        "error",
+        "checkpoint",
+        "raw_output_id",
+        "exit_code",
+        "files",
+        "question",
+        "skipped",
+    ];
+    let mut retained = serde_json::Map::new();
+    for key in keys {
+        if let Some(value) = value.get(key) {
+            retained.insert(key.into(), value.clone());
+        }
+    }
+    retained.insert("archived".into(), json!(true));
+    let compact = serde_json::Value::Object(retained).to_string();
+    if compact.len() >= message.content.len() {
+        return false;
+    }
+    message.content = compact;
+    true
 }
 
 fn historical_digest(archived: &[(String, Message)], limit: usize) -> Option<String> {
@@ -2127,10 +2245,24 @@ mod tests {
                 Message::tool("call", &json!({"text":"x".repeat(10_000),"revision":"r"})),
             ),
         ];
-        let (context, summary) =
-            assemble(&archive, "", 4000, 500, &[], true, 0.85, 1, true).unwrap();
+        let result = assemble(
+            &archive,
+            "",
+            ContextLimits {
+                window: 4000,
+                reserve: 500,
+                schema_tokens: 0,
+            },
+            &ContextConfig::default(),
+            None,
+            true,
+            || {},
+        )
+        .unwrap();
+        let context = result.messages;
+        let summary = result.checkpoint.unwrap().digest;
         assert!(
-            summary.unwrap().contains(
+            summary.contains(
                 "Answered turn\nPrevious request: first objective\nPrevious outcome: done"
             )
         );
@@ -2178,17 +2310,98 @@ mod tests {
                 Message::tool("question", &json!({"answer": answer})),
             ),
         ];
-        let (context, summary) =
-            assemble(&archive, "", 1800, 500, &[], true, 0.85, 1, true).unwrap();
+        let result = assemble(
+            &archive,
+            "",
+            ContextLimits {
+                window: 1800,
+                reserve: 500,
+                schema_tokens: 0,
+            },
+            &ContextConfig::default(),
+            None,
+            true,
+            || {},
+        )
+        .unwrap();
+        let context = result.messages;
+        let summary = result.checkpoint.unwrap().digest;
         assert!(
-            summary
-                .unwrap()
-                .contains("Interrupted turn\nPrevious request: A task that was interrupted")
+            summary.contains("Interrupted turn\nPrevious request: A task that was interrupted")
         );
         let tool = context.last().unwrap();
         assert_eq!(tool.call_id.as_deref(), Some("question"));
         let content: serde_json::Value = serde_json::from_str(&tool.content).unwrap();
         assert_eq!(content["answer"], answer);
+    }
+
+    #[test]
+    fn auto_compact_checkpoint_keeps_older_turns_out_of_later_requests() {
+        let mut history = vec![
+            (
+                "earlier".into(),
+                Message::new("user", format!("Old task {}", "x".repeat(9_000))),
+            ),
+            (
+                "earlier".into(),
+                Message::new("assistant", "Earlier outcome"),
+            ),
+            (
+                "current".into(),
+                Message::new("user", "Check the latest change"),
+            ),
+        ];
+        let limits = ContextLimits {
+            window: 4000,
+            reserve: 500,
+            schema_tokens: 0,
+        };
+        let config = ContextConfig {
+            compact_threshold: 0.6,
+            preserve_recent_turns: 1,
+            ..ContextConfig::default()
+        };
+        let started = std::cell::Cell::new(false);
+        let result = assemble(&history, "", limits, &config, None, false, || {
+            started.set(true)
+        })
+        .unwrap();
+        assert!(started.get());
+        let checkpoint = result.checkpoint.unwrap();
+        assert_eq!(checkpoint.first_live_turn.as_deref(), Some("current"));
+        assert!(token_estimate(&result.messages) < result.before);
+        history.push(("current".into(), Message::new("assistant", "Checked")));
+        history.push((
+            "next".into(),
+            Message::new("user", "Start a different task"),
+        ));
+        let no_auto = ContextConfig {
+            auto_compact: false,
+            ..config
+        };
+        let next = assemble(
+            &history,
+            "",
+            limits,
+            &no_auto,
+            Some(&checkpoint),
+            false,
+            || panic!("unexpected compaction"),
+        )
+        .unwrap();
+        assert!(next.checkpoint.is_none());
+        assert_eq!(next.messages.len(), 4);
+        assert!(next.messages[1].content.contains("Earlier outcome"));
+        assert!(
+            !next
+                .messages
+                .iter()
+                .any(|message| message.content.contains(&"x".repeat(1000)))
+        );
+        assert_eq!(
+            next.messages.last().unwrap().content,
+            "Current user request:\nStart a different task"
+        );
     }
 
     #[test]

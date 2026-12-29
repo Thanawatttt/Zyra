@@ -43,6 +43,13 @@ pub struct Session {
     pub preview: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextCheckpoint {
+    pub first_live_turn: Option<String>,
+    pub trimmed_through: usize,
+    pub digest: String,
+}
+
 pub struct Store {
     db: Connection,
     directory: PathBuf,
@@ -471,10 +478,23 @@ impl Store {
         Ok(())
     }
 
-    pub fn summary(&self, session: &str, summary: &str) -> Result<()> {
+    pub fn save_compaction(&self, session: &str, checkpoint: &ContextCheckpoint) -> Result<()> {
         self.db.execute("INSERT INTO summaries VALUES (?1,?2,?3) ON CONFLICT(session) DO UPDATE SET summary=excluded.summary,updated=excluded.updated",
-            params![session,summary,now()])?;
+            params![session,serde_json::to_string(checkpoint)?,now()])?;
         Ok(())
+    }
+
+    pub fn compaction(&self, session: &str) -> Result<Option<ContextCheckpoint>> {
+        let stored: Option<String> = self
+            .db
+            .query_row(
+                "SELECT summary FROM summaries WHERE session=?1",
+                [session],
+                |row| row.get(0),
+            )
+            .optional()?;
+        // Older releases stored a plain text preview without a reusable boundary.
+        Ok(stored.and_then(|value| serde_json::from_str(&value).ok()))
     }
 
     pub fn record(
@@ -890,6 +910,55 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compaction_survives_reopening_and_forking_a_session() {
+        let data = tempfile::tempdir().unwrap();
+        let mut store = Store::open(data.path()).unwrap();
+        let session = store.create(data.path(), "mock", "compact").unwrap();
+        store
+            .record(
+                &session,
+                "old",
+                &Message::new("user", "Original task"),
+                Usage::default(),
+            )
+            .unwrap();
+        store
+            .record(
+                &session,
+                "live",
+                &Message::new("user", "Current task"),
+                Usage::default(),
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO summaries VALUES (?1, 'legacy digest', 0)",
+                [&session],
+            )
+            .unwrap();
+        assert_eq!(store.compaction(&session).unwrap(), None);
+        let checkpoint = ContextCheckpoint {
+            first_live_turn: Some("live".into()),
+            trimmed_through: 0,
+            digest: "Earlier task completed.".into(),
+        };
+        store.save_compaction(&session, &checkpoint).unwrap();
+        drop(store);
+        let mut reopened = Store::open(data.path()).unwrap();
+        assert_eq!(
+            reopened.compaction(&session).unwrap().as_ref(),
+            Some(&checkpoint)
+        );
+        let fork = reopened.fork(&session, None).unwrap();
+        assert_eq!(
+            reopened.compaction(&fork).unwrap().as_ref(),
+            Some(&checkpoint)
+        );
+        assert_eq!(reopened.history(&fork).unwrap().len(), 2);
+    }
 
     #[test]
     fn restores_session_and_refuses_ledger_replay() {
