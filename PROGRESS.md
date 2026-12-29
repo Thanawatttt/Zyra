@@ -615,3 +615,22 @@ New test verified: `tui::tests::running_background_job_shows_live_elapsed_minute
 | `cargo test --locked` | Pass (99 unit tests, 3 `mock_agent` integration tests; `benchmarks` and `language_server` ignored by default, `terminal` has 0 Windows tests) |
 
 New test verified: `tui::tests::side_tab_toggles_by_click_and_shows_folder_model_tokens_diff`.
+
+## 2026-12-29 — Prevent Task Drift Back to Earlier Requests
+
+### Changes
+
+- `src/agent.rs`:
+  - `assemble()`: prefixes earlier user messages (`index != active`) with `[Earlier request — reference only]\n` without mutating stored archive or breaking tool call/result pairing, keeps `Current user request:\n` exclusively on the latest user message, and appends a concise `Turn priority:` instruction to `system` whenever earlier user turns exist.
+  - `attach_digest()`: wraps injected compaction digests and workspace memory with `[Earlier session reference — do not execute unless asked]` ... `[End of earlier reference]` and accounts for the wrapper size in the context capacity check.
+  - `attach_todo_state()`: skips injecting stale checklists once all todos are `done`/`skipped`, and explicitly instructs the model to follow `Current user request:` and replace/clear the plan via `todo` when a new task is given.
+
+### Verification Gates (Windows x86-64 MSVC)
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Pass |
+| `cargo clippy --locked --all-targets -- -D warnings` | Pass |
+| `cargo test --locked` | Pass (102 unit tests, 3 `mock_agent` integration tests; `benchmarks` and `language_server` ignored by default, `terminal` has 0 Windows tests) |
+
+New tests verified: `agent::tests::skips_stale_completed_todos_in_system_context`, `agent::tests::assemble_marks_earlier_user_requests_and_keeps_latest_active`, and `agent::tests::attach_digest_fences_earlier_reference_before_active_request`.

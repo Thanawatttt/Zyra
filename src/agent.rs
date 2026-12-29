@@ -2793,13 +2793,19 @@ fn parse_timeout_arg(raw: &str) -> Result<u64> {
 }
 
 fn attach_todo_state(messages: &mut [Message], goal: &str, todos: &[serde_json::Value]) {
+    let has_open_todos = !remaining_todos(todos).is_empty();
+    if !todos.is_empty() && !has_open_todos {
+        return;
+    }
     if goal.is_empty() && todos.is_empty() {
         return;
     }
     let Some(system) = messages.first_mut().filter(|m| m.role == "system") else {
         return;
     };
-    let mut block = String::from("\n\nActive AI plan (updated via todo tool):");
+    let mut block = String::from(
+        "\n\nActive AI plan (if 'Current user request:' is a new task, follow it and replace/clear this plan via todo tool):",
+    );
     if !goal.is_empty() {
         block.push_str(&format!("\nGoal: {goal}"));
     }
@@ -3328,6 +3334,7 @@ fn assemble(
     on_compacting: impl FnOnce(),
 ) -> Result<ContextAssembly> {
     const ACTIVE_REQUEST: &str = "Current user request:\n";
+    const EARLIER_REQUEST: &str = "[Earlier request — reference only]\n";
     let mut system = format!(
         "{SYSTEM}\n\n{PROGRESS_GUIDANCE}\n\nRuntime OS: {}.",
         std::env::consts::OS
@@ -3337,10 +3344,15 @@ fn assemble(
         system.push_str(rules);
     }
     let capacity = limits.capacity();
-    let base = Message::new("system", system);
     let active = archived
         .iter()
         .rposition(|(_, message)| message.role == "user");
+    if active.is_some_and(|index| index > 0) {
+        system.push_str(
+            "\n\nTurn priority: Earlier user requests are superseded reference only. Execute ONLY the latest 'Current user request:'.",
+        );
+    }
+    let base = Message::new("system", system);
     let saved_boundary = saved.and_then(|checkpoint| {
         let turn = checkpoint.first_live_turn.as_ref()?;
         archived
@@ -3359,8 +3371,12 @@ fn assemble(
                     .map(|(offset, (_, message))| {
                         let index = begin + offset;
                         let mut message = message.clone();
-                        if Some(index) == active && index > 0 {
-                            message.content.insert_str(0, ACTIVE_REQUEST);
+                        if message.role == "user" {
+                            if Some(index) == active && index > 0 {
+                                message.content.insert_str(0, ACTIVE_REQUEST);
+                            } else if Some(index) != active {
+                                message.content.insert_str(0, EARLIER_REQUEST);
+                            }
                         }
                         if index < already_trimmed {
                             trim_tool_output(&mut message);
@@ -3487,11 +3503,16 @@ fn assemble(
 }
 
 fn attach_digest(messages: &mut [Message], digest: &str, capacity: usize) {
-    if !digest.is_empty()
-        && token_estimate(messages) + (digest.len() + 2).div_ceil(3) <= capacity
+    if digest.is_empty() {
+        return;
+    }
+    let wrapped = format!(
+        "[Earlier session reference — do not execute unless asked]\n{digest}\n[End of earlier reference]\n\n"
+    );
+    if token_estimate(messages) + (wrapped.len() + 2).div_ceil(3) <= capacity
         && let Some(first_user) = messages.iter_mut().find(|message| message.role == "user")
     {
-        first_user.content.insert_str(0, &format!("{digest}\n\n"));
+        first_user.content.insert_str(0, &wrapped);
     }
 }
 
@@ -3938,6 +3959,99 @@ mod tests {
                 .content
                 .contains("2. [in_progress] Run cargo test")
         );
+    }
+
+    #[test]
+    fn skips_stale_completed_todos_in_system_context() {
+        let mut messages = vec![
+            Message::new("system", "base"),
+            Message::new("user", "start task B"),
+        ];
+        attach_todo_state(
+            &mut messages,
+            "Old task A",
+            &[
+                json!({"title": "Step 1", "status": "done", "done": true}),
+                json!({"title": "Step 2", "status": "skipped", "done": false}),
+            ],
+        );
+        assert_eq!(messages[0].content, "base");
+        assert!(!messages[0].content.contains("Old task A"));
+    }
+
+    #[test]
+    fn assemble_marks_earlier_user_requests_and_keeps_latest_active() {
+        let mut call_msg = Message::new("assistant", "");
+        call_msg.calls.push(crate::wire::Call {
+            id: "c1".into(),
+            name: "read".into(),
+            arguments: "{}".into(),
+        });
+        let archive = vec![
+            (
+                "a".into(),
+                Message::new("user", "Task A: Open Bukkit Layer"),
+            ),
+            ("a".into(), call_msg),
+            ("a".into(), Message::tool("c1", &json!({"ok": true}))),
+            ("a".into(), Message::new("assistant", "Finished Task A.")),
+            (
+                "b".into(),
+                Message::new("user", "Task B: build release and deploy"),
+            ),
+        ];
+        let result = assemble(
+            &archive,
+            "",
+            ContextLimits {
+                window: 16_000,
+                reserve: 1_000,
+                schema_tokens: 0,
+            },
+            &ContextConfig::default(),
+            None,
+            false,
+            || panic!("unexpected compaction"),
+        )
+        .unwrap();
+        let msgs = &result.messages;
+        assert!(msgs[0].content.contains("Turn priority:"));
+        assert_eq!(
+            msgs[1].content,
+            "[Earlier request — reference only]\nTask A: Open Bukkit Layer"
+        );
+        assert_eq!(msgs[2].calls[0].id, "c1");
+        assert_eq!(msgs[3].call_id.as_deref(), Some("c1"));
+        assert_eq!(
+            msgs[5].content,
+            "Current user request:\nTask B: build release and deploy"
+        );
+        assert_eq!(archive[0].1.content, "Task A: Open Bukkit Layer");
+    }
+
+    #[test]
+    fn attach_digest_fences_earlier_reference_before_active_request() {
+        let mut messages = vec![
+            Message::new("system", "sys"),
+            Message::new("user", "Current user request:\nTask B"),
+        ];
+        attach_digest(&mut messages, "Previous request: Task A", 4_000);
+        assert!(
+            messages[1]
+                .content
+                .starts_with("[Earlier session reference — do not execute unless asked]\n")
+        );
+        assert!(
+            messages[1]
+                .content
+                .contains("[End of earlier reference]\n\n")
+        );
+        assert!(
+            messages[1]
+                .content
+                .ends_with("Current user request:\nTask B")
+        );
+        assert!(!messages[0].content.contains("Task A"));
     }
 
     #[test]
