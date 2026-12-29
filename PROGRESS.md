@@ -359,3 +359,11 @@ On Windows ConPTY / non-bracketed terminals, multiline pastes can arrive as rapi
 - Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and the standard test suite passed (71 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test).
 - Checked edit cards, question input, and footer layouts with Ratatui's test backend at mobile and desktop widths. A local HTTP fixture verified web query encoding, API-key header handling, and source filtering. A mock provider verified that answering a question resumes the same tool exchange. Live Brave searches were not run.
 - The earlier Windows x64 release workflow passed its executable smoke test and uploaded a ZIP and checksum during the pull request run. The publish job is exercised on version tags.
+
+## Keep the latest user request active
+
+- Provider requests mark the latest user message as the current request, including requests sent after tool calls and when resuming a session.
+- Compaction sends earlier requests alongside their outcomes as reference history. The digest stays out of the system message and fits in the context left after the active turn.
+- Compacted tool responses retain clarifying questions and answers.
+
+Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and the standard test suite passed (72 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test). The CLI integration test completes a file edit and then starts a different file task in the same saved session. Context tests cover compacted history, current tool pairing, and long question answers. The opt-in benchmark and language-server test were not run.

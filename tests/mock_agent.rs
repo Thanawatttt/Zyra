@@ -359,6 +359,11 @@ jitter=false
                         complete(connection, "Updated score to 42.", &[]);
                     }
                     6 => {
+                        assert_eq!(last["role"], "user");
+                        assert_eq!(
+                            last["content"],
+                            "Current user request:\nConfirm the previous change"
+                        );
                         assert!(
                             messages.iter().any(|m| m["role"] == "assistant"
                                 && m["content"] == "Updated score to 42.")
@@ -372,10 +377,43 @@ jitter=false
                         );
                         complete(connection, "The session kept the edit.", &[]);
                     }
+                    7 => {
+                        assert_eq!(last["role"], "user");
+                        assert_eq!(
+                            last["content"],
+                            "Current user request:\nCreate follow-up.txt with new work"
+                        );
+                        complete(
+                            connection,
+                            "",
+                            &[call(
+                                "follow-up",
+                                "edit",
+                                json!({
+                                    "path": "follow-up.txt",
+                                    "operations": [{"op": "create_file", "text": "new work"}]
+                                }),
+                            )],
+                        );
+                    }
+                    8 => {
+                        assert_eq!(last["tool_call_id"], "follow-up");
+                        assert!(
+                            messages
+                                .iter()
+                                .rev()
+                                .find(|message| message["role"] == "user")
+                                .unwrap()["content"]
+                                .as_str()
+                                .unwrap()
+                                .starts_with("Current user request:\nCreate follow-up.txt")
+                        );
+                        complete(connection, "Created follow-up.txt.", &[]);
+                    }
                     _ => unreachable!(),
                 }
             },
-            7,
+            9,
         )
     });
     let first = command(root.path(), &config, private.path())
@@ -403,6 +441,24 @@ jitter=false
         String::from_utf8_lossy(&resume.stderr)
     );
     assert!(String::from_utf8_lossy(&resume.stdout).contains("The session kept"));
+    let follow_up = command(root.path(), &config, private.path())
+        .args([
+            "--resume",
+            "last",
+            "-p",
+            "Create follow-up.txt with new work",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        follow_up.status.success(),
+        "{}",
+        String::from_utf8_lossy(&follow_up.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("follow-up.txt")).unwrap(),
+        "new work"
+    );
     server.join().unwrap();
 }
 
