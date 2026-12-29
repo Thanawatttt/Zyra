@@ -363,6 +363,6 @@ On Windows ConPTY / non-bracketed terminals, multiline pastes can arrive as rapi
 ## Compact terminal tool summaries and activity
 
 - Explore and search cards show the query or file filter. Explore also reports scanned files and returned paths. Execute and verify cards show the command and its exit status and duration, with the archived output command available in expanded details.
-- The composer border shows temporary model activity during requests. Thinking and response states stay outside the chat history.
+- The composer border shows temporary model activity and concrete public progress updates. Each update replaces the previous line, and updates stay outside the chat history. The current tool provides an activity label when the model sends no update.
 
-Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and the standard suite passed (72 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test). A separate 58-column pseudo-terminal smoke test with a local mock provider verified the composer Thinking state and completed explore and execute cards. The opt-in benchmarks and real language-server test were not run.
+Verified on Debian 13 x86-64 with Rust 1.101.0. Formatting, Clippy, and the standard suite passed (73 unit tests, 3 mock-agent tests, and 1 pseudo-terminal test). Separate 58-column pseudo-terminal smoke tests with a local mock provider verified that streamed updates replace each other in the composer, stay out of chat, and leave completed explore and execute cards visible. The opt-in benchmarks and real language-server test were not run.

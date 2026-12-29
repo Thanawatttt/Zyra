@@ -415,6 +415,78 @@ impl Dispatcher<'_> {
     }
 }
 
+pub(crate) fn activity_target(call: &Call) -> Option<String> {
+    if !matches!(
+        call.name.as_str(),
+        "execute" | "verify" | "explore" | "search"
+    ) {
+        return None;
+    }
+    let args = call.args().ok()?;
+    match call.name.as_str() {
+        "execute" | "verify" => {
+            let command = if let Some(stages) = args["stages"].as_array() {
+                stages
+                    .iter()
+                    .take(4)
+                    .filter_map(command_preview)
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            } else {
+                command_preview(&args)?
+            };
+            if command.is_empty() {
+                return None;
+            }
+            let cwd = args["cwd"]
+                .as_str()
+                .filter(|path| !path.is_empty() && *path != ".");
+            Some(cwd.map_or_else(
+                || command.clone(),
+                |dir| format!("{command} in {}", preview(dir, 120)),
+            ))
+        }
+        "explore" | "search" => {
+            let query = args["query"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty());
+            let glob = args["glob"].as_str().filter(|text| !text.trim().is_empty());
+            Some(match (query, glob) {
+                (Some(query), Some(glob)) => {
+                    format!("{} in {}", preview(query, 160), preview(glob, 160))
+                }
+                (Some(query), None) => preview(query, 160).to_owned(),
+                (None, Some(glob)) => preview(glob, 160).to_owned(),
+                (None, None) => "Scan workspace files".into(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn command_preview(args: &serde_json::Value) -> Option<String> {
+    let mut command = preview(args["program"].as_str()?, 120).to_owned();
+    if let Some(arguments) = args["args"].as_array() {
+        for arg in arguments
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .take(8)
+        {
+            command.push(' ');
+            let arg = preview(arg, 120);
+            if arg.chars().any(char::is_whitespace) {
+                command.push_str(&format!("{arg:?}"));
+            } else {
+                command.push_str(arg);
+            }
+        }
+        if arguments.len() > 8 {
+            command.push_str(" ...");
+        }
+    }
+    Some(command)
+}
+
 pub fn run_hooks(
     hooks: &[Hook],
     cwd: &std::path::Path,

@@ -6,6 +6,7 @@ use crate::{
         osc52_copy_sequence, slice_lines, strip_terminal_escapes,
     },
     store::Session,
+    tools::activity_target,
     wire::{Call, Cancel, Message},
     workspace::preview,
 };
@@ -260,6 +261,7 @@ struct State {
     model: String,
     mode: usize,
     status: String,
+    progress: Option<String>,
     busy: Option<Cancel>,
     busy_started: Option<Instant>,
     anim_tick: usize,
@@ -311,6 +313,7 @@ impl Default for State {
             model: String::new(),
             mode: 1,
             status: String::new(),
+            progress: None,
             busy: None,
             busy_started: None,
             anim_tick: 0,
@@ -425,6 +428,7 @@ impl State {
                 self.sessions = None;
                 self.scroll = 0;
                 self.status = "Ready".into();
+                self.progress = None;
                 for message in history {
                     self.message(message);
                 }
@@ -441,17 +445,23 @@ impl State {
             Event::Delta(text) => {
                 if !text.trim().is_empty() {
                     self.status = "Responding".into();
+                    self.progress = None;
                 }
                 self.stream.push_str(&text);
             }
-            Event::Reset => self.stream.clear(),
+            Event::Reset => {
+                self.stream.clear();
+                self.progress = None;
+            }
             Event::ModelPending => self.status = "Thinking".into(),
+            Event::Progress(text) => self.progress = Some(text),
             Event::Status(text) => self.status = text,
             Event::Error(error) => {
                 if self.status == "Opening session" {
                     self.fatal = Some(error.clone());
                 }
                 self.status = "Needs attention".into();
+                self.progress = None;
                 self.approval_command = false;
                 self.message(Message::new("error", error));
             }
@@ -461,6 +471,7 @@ impl State {
                 self.approval = None;
                 self.question = None;
                 self.stream.clear();
+                self.progress = None;
                 if self.status != "Needs attention" {
                     self.status = "Ready".into();
                 }
@@ -473,6 +484,7 @@ impl State {
                 self.approval = Some(text);
             }
             Event::Question { prompt, reply } => {
+                self.progress = None;
                 self.question = Some(QuestionBox {
                     prompt,
                     reply,
@@ -1738,7 +1750,7 @@ fn activity_title(state: &State, width: usize, theme: Theme) -> Line<'static> {
         &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
     };
     let spinner = frames[state.anim_tick % frames.len()];
-    let status = match state.status.as_str() {
+    let status = match state.progress.as_deref().unwrap_or(&state.status) {
         "" | "Ready" | "Working" => "Working",
         other => other,
     };
@@ -2177,7 +2189,7 @@ fn draw(frame: &mut ratatui::Frame, state: &State, theme: Theme) {
             ];
             let width = width.saturating_sub(title.width() + 6);
             if width > 0
-                && let Some(action) = call.and_then(tool_action)
+                && let Some(action) = call.and_then(activity_target)
             {
                 let action = sanitize(&action).replace('\n', " ");
                 heading.push(Span::styled(" · ", Style::default().fg(theme.muted)));
@@ -3298,78 +3310,6 @@ fn render_inline_markdown(text: &str, theme: Theme) -> Vec<Span<'static>> {
     spans
 }
 
-fn tool_action(call: &Call) -> Option<String> {
-    if !matches!(
-        call.name.as_str(),
-        "execute" | "verify" | "explore" | "search"
-    ) {
-        return None;
-    }
-    let args = call.args().ok()?;
-    match call.name.as_str() {
-        "execute" | "verify" => {
-            let command = if let Some(stages) = args["stages"].as_array() {
-                stages
-                    .iter()
-                    .take(4)
-                    .filter_map(command_preview)
-                    .collect::<Vec<_>>()
-                    .join(" | ")
-            } else {
-                command_preview(&args)?
-            };
-            if command.is_empty() {
-                return None;
-            }
-            let cwd = args["cwd"]
-                .as_str()
-                .filter(|path| !path.is_empty() && *path != ".");
-            Some(cwd.map_or_else(
-                || command.clone(),
-                |dir| format!("{command} in {}", preview(dir, 120)),
-            ))
-        }
-        "explore" | "search" => {
-            let query = args["query"]
-                .as_str()
-                .filter(|text| !text.trim().is_empty());
-            let glob = args["glob"].as_str().filter(|text| !text.trim().is_empty());
-            Some(match (query, glob) {
-                (Some(query), Some(glob)) => {
-                    format!("{} in {}", preview(query, 160), preview(glob, 160))
-                }
-                (Some(query), None) => preview(query, 160).to_owned(),
-                (None, Some(glob)) => preview(glob, 160).to_owned(),
-                (None, None) => "Scan workspace files".into(),
-            })
-        }
-        _ => None,
-    }
-}
-
-fn command_preview(args: &serde_json::Value) -> Option<String> {
-    let mut command = preview(args["program"].as_str()?, 120).to_owned();
-    if let Some(arguments) = args["args"].as_array() {
-        for arg in arguments
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .take(8)
-        {
-            command.push(' ');
-            let arg = preview(arg, 120);
-            if arg.chars().any(char::is_whitespace) {
-                command.push_str(&format!("{arg:?}"));
-            } else {
-                command.push_str(arg);
-            }
-        }
-        if arguments.len() > 8 {
-            command.push_str(" ...");
-        }
-    }
-    Some(command)
-}
-
 fn tool_label(value: Option<&serde_json::Value>) -> String {
     let Some(v) = value else {
         return "Result available · Ctrl+O".into();
@@ -3669,6 +3609,27 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(border.contains("Thinking"));
+        assert!(state.event(Event::Progress("Checking project files".into()), &requests));
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let first = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(first.contains("Checking project files"));
+        assert!(state.event(Event::Progress("Running tests".into()), &requests));
+        terminal.draw(|frame| draw(frame, &state, theme)).unwrap();
+        let second = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(second.contains("Running tests"));
+        assert!(!second.contains("Checking project files"));
         assert!(state.messages.is_empty());
         assert!(state.event(Event::Delta("Reply".into()), &requests));
         assert_eq!(state.status, "Responding");
@@ -3682,6 +3643,7 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(!rendered2.contains("Thinking"));
+        assert!(!rendered2.contains("Running tests"));
         assert!(rendered2.contains("Keep this draft"));
     }
 
